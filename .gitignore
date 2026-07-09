@@ -1,0 +1,76 @@
+# ==============================================================================
+# IBM Storage Defender Data Protect — VMware IaC
+# .gitignore
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# Terraform — live state & credentials
+# terraform.tfvars holds real environment values (hostnames, IPs, passwords).
+# Never commit state files — they capture the full resource graph including
+# any sensitive outputs.
+# ------------------------------------------------------------------------------
+
+# Live variable files — contain environment-specific values and credentials
+terraform.tfvars
+*.auto.tfvars
+
+# Terraform state — may contain sensitive resource attributes
+*.tfstate
+*.tfstate.*
+*.tfstate.lock.info
+
+# Terraform working directory and downloaded provider binaries
+**/.terraform/
+.terraform.lock.hcl
+**/.terraform.lock.hcl
+
+# Terraform plan output (may contain sensitive values)
+*.tfplan
+tfplan
+
+# Crash log
+crash.log
+crash.*.log
+
+# ------------------------------------------------------------------------------
+# OVA / OVF images — large binaries, distributed separately
+# ------------------------------------------------------------------------------
+*.ova
+*.ovf
+*.vmdk
+
+# ------------------------------------------------------------------------------
+# Shell script credentials / temp files
+# ------------------------------------------------------------------------------
+*.env
+.env.*
+*.secret
+govc-env
+
+# ------------------------------------------------------------------------------
+# Vendored submodule — terraform-provider-cohesity is a separate git repo,
+# kept locally for reference only. Do not commit it into this repository.
+# ------------------------------------------------------------------------------
+terraform-provider-cohesity/
+
+# ------------------------------------------------------------------------------
+# macOS
+# ------------------------------------------------------------------------------
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# ------------------------------------------------------------------------------
+# Editors & IDEs
+# ------------------------------------------------------------------------------
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# ------------------------------------------------------------------------------
+# Logs & temp files
+# ------------------------------------------------------------------------------
+*.log
+/tmp/
