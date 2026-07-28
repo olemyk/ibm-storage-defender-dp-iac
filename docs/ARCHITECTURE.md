@@ -127,7 +127,7 @@ ordering explicit and operator-controlled.
 
 ```
 SCALE-UP (add a node):
-  Prerequisite: Enable SSH in Cohesity UI (Admin → Security → SSH Settings → Enable SSH)
+  Prerequisite: Set support user password in Cohesity UI (Settings → Access Management → Support tab → Linux Shell Password → Update Password)
   Prerequisite: export TF_VAR_support_password="YourPass14+Chars"
 
   Using deploy.sh (recommended — handles tfvars + VM + SSH join automatically):
@@ -177,7 +177,8 @@ Node addition uses **SSH** with the `support` OS user:
 - **Authentication:** password — set via `TF_VAR_support_password` (min 14 chars, complexity enforced)
 - **Command executed:** `iris_cli cluster add-nodes node-ips=<ip1,ip2,...>`
 - **SSH prerequisite:** SSH is **disabled by default** on the cluster after creation.
-  It must be manually enabled: **Cohesity UI → Admin → Security → SSH Settings → Enable SSH**
+  Set the support user Linux Shell Password in the Cohesity UI:
+  **Settings → Access Management → Support tab → Linux Shell Password → Update Password**
 - **Post-SSH polling:** The provider polls `GET /v2/clusters/status` and `GET /v2/clusters/nodes`
   until the new node's `activeOperation == "kNoActiveOperation"` and `inCluster == true`
 

@@ -30,8 +30,8 @@ Requires: `TF_VAR_vsphere_password`, `TF_VAR_support_password`
 
 > **⚠ SSH disclaimer:** `add-node` uses SSH with the `support` OS user
 > (`iris_cli cluster add-nodes`). The `support_password` variable **must be explicitly SET**.
-> SSH is disabled by default after cluster creation on 7.4.x — it must be manually enabled
-> in the Cohesity UI: **Admin → Security → SSH Settings → Enable SSH**.
+> Before running `add-node`, set the support user's Linux Shell Password in the Cohesity UI:
+> **Settings → Access Management → Support tab → Linux Shell Password → Update Password**.
 > The provider uses `golang.org/x/crypto/ssh` internally (no `sshpass` binary needed).
 
 **`./deploy.sh remove-node <IP>`**

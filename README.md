@@ -446,8 +446,9 @@ Disk sizing is governed by the Virtual Edition edition — see [hardware require
 > SSH is **disabled by default** on the cluster after initial creation (7.4.x).
 > Both prerequisites must be met before running `add-node`:
 >
-> 1. **Enable SSH** in the Cohesity UI: **Admin → Security → SSH Settings → Enable SSH**
-> 2. **Set the support password:** `export TF_VAR_support_password="YourStrong@Pass14Chars"`
+> 1. **Set the support user password** in the Cohesity UI:
+>    **Settings → Access Management → Support tab → Linux Shell Password → Update Password**
+> 2. **Set the support password env var:** `export TF_VAR_support_password="YourStrong@Pass14Chars"`
 >
 > The provider uses `golang.org/x/crypto/ssh` internally — no `sshpass` binary is needed.
 > The `support_password` is the SSH login password for the `support` OS user on the cluster nodes.
@@ -689,8 +690,9 @@ terraform import dataprotect_cluster.cluster "${CLUSTER_ID}"
 Node addition uses `iris_cli cluster add-nodes` over SSH as the `support` user.
 On 7.4.x, SSH is disabled after cluster creation.
 
-1. Enable SSH in the Cohesity UI: **Admin → Security → SSH Settings → Enable SSH**
-2. Set the support password:
+1. Set the support user password in the Cohesity UI:
+   **Settings → Access Management → Support tab → Linux Shell Password → Update Password**
+2. Set the support password env var:
    ```bash
    export TF_VAR_support_password="YourStrong@Pass14Chars"
    ```
