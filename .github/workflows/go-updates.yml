@@ -17,15 +17,16 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version-file: terraform-provider-dataprotect/go.mod
           cache: true
+          cache-dependency-path: terraform-provider-dataprotect/go.sum
 
       - name: Update all dependencies
         working-directory: terraform-provider-dataprotect
