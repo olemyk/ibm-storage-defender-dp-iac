@@ -74,3 +74,12 @@ terraform-provider-cohesity/
 # ------------------------------------------------------------------------------
 *.log
 /tmp/
+74-Data-Protect-User-Guide.pdf
+docs/code-review.md
+docs/code-review-2025-07-14.md
+.bob/
+docs/custom-provider-implementation-plan.md
+docs/custom-provider-implementation-plan.md
+docs/custom-provider-implementation-plan.md
+docs/terraform-ci-improvements-plan.md
+docs/custom-provider-implementation-plan.md

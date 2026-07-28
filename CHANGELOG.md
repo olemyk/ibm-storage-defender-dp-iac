@@ -6,6 +6,426 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+
+## [2.3.0] — 2025-07-19
+
+### Added
+
+#### `deploy.sh` — `add-node` and `remove-node` operational modes
+
+Two new `deploy.sh` modes automate the full scale-up and scale-down lifecycle without
+requiring the operator to manually edit `terraform.tfvars` or chain commands.
+
+**`./deploy.sh add-node <IP>`**
+
+Handles the complete scale-up sequence in one command:
+
+1. Adds the IP to `node_ips` in `terraform.tfvars` (increments `num_nodes` automatically)
+2. Deploys the new VM via `vm_deploy`
+3. Waits `BOOT_WAIT_SECONDS` (default 600 s) for firstboot
+4. Runs `cluster_init` — provider SSH-joins the node via `iris_cli cluster add-nodes`
+5. Makes a `.bak` backup of `terraform.tfvars` before editing
+
+Requires: `TF_VAR_vsphere_password`, `TF_VAR_support_password`
+
+> **⚠ SSH disclaimer:** `add-node` uses SSH with the `support` OS user
+> (`iris_cli cluster add-nodes`). The `support_password` variable **must be explicitly SET**.
+> SSH is disabled by default after cluster creation on 7.4.x — it must be manually enabled
+> in the Cohesity UI: **Admin → Security → SSH Settings → Enable SSH**.
+> The provider uses `golang.org/x/crypto/ssh` internally (no `sshpass` binary needed).
+
+**`./deploy.sh remove-node <IP>`**
+
+Handles the complete scale-down sequence in one command:
+
+1. Removes the IP from `node_ips` in `terraform.tfvars` (decrements `num_nodes` automatically)
+2. Runs `cluster_init` — provider calls `POST /v2/nodes/{id}/remove` pre-checks, then ejects
+   the node and polls `GET /v2/clusters/status` until the drain is complete
+3. Destroys the VM via `vm_deploy` only after Cohesity confirms the node is fully ejected
+4. Restores `terraform.tfvars` from the `.bak` backup if any step fails
+
+Requires: `TF_VAR_vsphere_password`
+
+> **⚠ Known bug — Node Removal hangs on tested version (7.4_release-20260326_e7bbc9e1)**
+>
+> `POST /v2/nodes/{id}/remove` via the REST API is used for node removal, but
+> `GET /v2/clusters/status` may never clear `currentOperation` from `"NodeRemoval"` to idle
+> in the current tested version. The Cohesity API accepts the removal request and the UI may
+> show the node as "Removing", but the completion signal (`currentOperation == ""`) is never
+> returned, causing the provider's `waitForNodeRemoval` polling loop to block until the 3-hour
+> `nodeRemovalPollMax` timeout expires.
+>
+> **Workaround:** Cancel the in-progress removal via the REST API:
+> ```bash
+> TOKEN=$(curl -sk -X POST https://<node-ip>/v2/access-tokens \
+>   -H 'Content-Type: application/json' \
+>   -d '{"username":"admin","password":"<pass>","domain":"LOCAL"}' \
+>   | python3 -c 'import sys,json; print(json.load(sys.stdin)["accessToken"])')
+> curl -sk -X POST "https://<node-ip>/v2/nodes/<node-id>/remove" \
+>   -H "Authorization: Bearer $TOKEN" \
+>   -H 'Content-Type: application/json' \
+>   -d '{"cancel":true}'
+> ```
+> Then restore `terraform.tfvars.bak` and retry, or use `./deploy.sh force-destroy-vms`
+> if the cluster is unrecoverable.
+
+#### `deploy.sh` — `force-destroy-vms` emergency mode
+
+New emergency destroy mode for when the Cohesity cluster is down or completely unrecoverable:
+
+1. Runs `terraform state rm dataprotect_cluster.cluster` on `cluster_init` — **no API calls
+   are made to the cluster** (avoids blocking on a dead provider endpoint)
+2. Runs `terraform destroy` on `vm_deploy` to delete all node VMs in vSphere
+3. Requires double confirmation (`YES` + `DESTROY`) before executing
+
+Use this when `./deploy.sh destroy` hangs or errors because the cluster is unreachable.
+**Do not use on a healthy cluster — data is not drained first.**
+
+#### Node removal pre-checks — `POST /v2/nodes/{id}/remove` with `isValidateOnly: true`
+
+Before committing to a node removal, the provider now calls `POST /v2/nodes/{id}/remove`
+with `isValidateOnly: true`. This surfaces space, quorum, and partition check failures
+immediately (within seconds) rather than letting a doomed removal run for hours before timing
+out. If any pre-check fails, the operation is aborted and the node is **not** marked for removal.
+
+**New client function:** `RunNodeRemovalPreCheck` in `internal/client/rest.go` —
+`POST /v2/nodes/{id}/remove` wrapper with `IsValidateOnly: true`; parses
+`RemoveNodeResponse.ValidationChecks` and surfaces failures with human-readable messages.
+
+#### `deploy.sh` — `tfvars_add_node` / `tfvars_remove_node` helpers
+
+Python-based in-place `terraform.tfvars` editors that add or remove a node IP from the
+`node_ips` block and adjust `num_nodes` atomically. Makes a `.bak` before every edit so
+`remove-node` can restore on failure. Uses Python instead of `sed`/`awk` for correct
+handling of multi-line HCL array blocks on both macOS and Linux.
+
+### Known Issues
+
+#### Node Removal hangs on firmware 7.4_release-20260326_e7bbc9e1
+
+`POST /v2/nodes/{id}/remove` is accepted by the API but `GET /v2/clusters/status`
+`currentOperation` never clears from `"NodeRemoval"` to idle. The `waitForNodeRemoval`
+polling loop will run until the 3-hour `nodeRemovalPollMax` timeout. This is a **REST API
+bug in the tested firmware version** — it is not a provider defect.
+
+Status: **open** — no workaround at the API level. Cancel and retry as described above.
+
+---
+
+## [2.2.3] — 2025-07-18
+
+### Added
+
+#### `PUT /v2/users/linux-password` — automatic admin password rotation after cluster creation
+
+**Background:** Cohesity sets `forcePasswordChange=true` on the `admin` account immediately
+after the first cluster is formed. Every subsequent `POST /v2/access-tokens` call returns
+`KValidationError: "The password has expired"` until the password is changed. Previously this
+required a manual browser step before Terraform could do anything further.
+
+**Fix:** On the **first successful token** obtained during the `waitForClusterActive` polling
+loop, the provider now calls `PUT /v2/users/linux-password` with:
+
+```json
+{ "username": "admin", "currentPassword": "admin", "newPassword": "<TF_VAR_admin_password>" }
+```
+
+This clears the `forcePasswordChange` flag and the subsequent status polling proceeds normally.
+The rotation is skipped when `TF_VAR_admin_password == "admin"` (no-op, not recommended for
+production). If the rotation call fails (e.g. the default password was already changed), a
+warning is logged and the existing `authPending` / `status=pending_password_change` fallback
+handles the situation gracefully.
+
+**Effective create flow:**
+
+```
+Step 1  waitForInitialToken     — wait for iris to answer on :443      (≤ 20 min)
+Step 2  waitForFreeNodes        — all nodes report as free             (≤ 20 min)
+Step 3  POST /v2/clusters       — submit cluster creation
+Step 4  waitForClusterActive:
+          first token success   → PUT /v2/users/linux-password (once)
+          subsequent cycles     → GET /v2/clusters/status until idle   (≤ 30 min)
+```
+
+**New client function:** [`UpdateLinuxPassword`](terraform-provider-dataprotect/internal/client/rest.go) —
+`PUT /v2/users/linux-password` wrapper with full `UpdateLinuxPasswordRequest` struct matching the
+OpenAPI spec. Can also be used standalone to validate a password (`verifyPassword: true`).
+
+### Fixed
+
+#### `install-provider.sh` — stale `.terraform/providers` cache cleared automatically
+
+After each install, the script now `find`-deletes the cached provider binary from all
+`.terraform/providers/` directories under the repo so `terraform init` always picks up the
+freshly built binary.
+
+---
+
+## [2.2.2] — 2025-07-18
+
+### Fixed
+
+#### `resourceClusterCreate` Step 1 — initial token fetch fails fast on fresh OVA
+
+**Symptom:** Running `./deploy.sh cluster` (or `terraform apply`) immediately after `./deploy.sh vms`
+produced:
+
+```
+Error: get access token for cluster create: … dial tcp 10.33.3.30:443: connect: connection refused
+```
+
+The iris service on a freshly deployed Cohesity OVA takes several minutes to start after the VM
+boots. The original code called `GetAccessToken` once and failed immediately on the first
+"connection refused". The deploy script's built-in `BOOT_WAIT_SECONDS` (default 600 s) is skipped
+when running `cluster` mode directly, and even in `full` mode the wait may not be long enough on
+slow vSphere storage.
+
+**Fix:** Replaced the single `GetAccessToken` call with a new `waitForInitialToken` helper that
+retries on transient connection errors (connection refused, timeout, TLS not ready) with the same
+30 s poll interval and 1200 s deadline used by `waitForFreeNodes`. Permanent auth errors
+(`*APIAuthError` — expired password, wrong credentials) still abort immediately.
+
+**Effective retry sequence after `vms` deploy:**
+
+```
+Step 1  waitForInitialToken     — retries until iris answers on :443   (up to 20 min)
+Step 2  waitForFreeNodes        — retries until all nodes show as free  (up to 20 min)
+Step 3  POST /v2/clusters       — single call (nodes are ready at this point)
+Step 4  waitForClusterActive    — polls until currentOperation is idle  (up to 30 min)
+```
+
+---
+
+## [2.2.1] — 2025-07-18
+
+### Fixed
+
+#### `waitForClusterActive` — token expiry + auth-error abort
+
+Two related failures in the post-create polling loop:
+
+| Bug | Symptom | Fix |
+|-----|---------|-----|
+| Stale token | Access token obtained before `POST /v2/clusters` expired after ~30 min; every subsequent status poll silently failed auth and retried until `postCreatePollMax` (1800s) | `waitForClusterActive` now accepts `*ProviderMeta` and re-fetches a fresh token at the start of every poll cycle |
+| Auth errors treated as transient | Expired/wrong password (`KValidationError`) was indistinguishable from a network error; Terraform retried for hours with zero progress | `GetAccessToken` wraps permanent credential failures in `*APIAuthError`; `waitForClusterActive` calls `client.IsAuthError()` and returns immediately with a message directing the operator to change the password in the Cohesity UI and then run `terraform import` |
+
+**Net result:** a cluster that is up but has an expired `admin` password now causes Terraform to abort within one 30-second poll cycle instead of timing out 30 minutes later.
+
+---
+
+## [2.2.0] — 2025-07-17
+
+Iterative hardening of the `dataprotect` provider based on live deployment testing against a
+4-node cluster running firmware `7.4_release-20260326_e7bbc9e1` on vSphere 8.
+
+### Fixed
+
+#### `GET /v2/clusters/nodes/free` — three bugs eliminated
+
+| Bug | Symptom | Fix |
+|-----|---------|-----|
+| Wrong JSON key | Response decoded to empty list every poll; `waitForFreeNodes` always timed out | `FreeNodesResponse.FreeNodes` → `FreeNodesResponse.Nodes` (spec field is `nodes`) |
+| Wrong node IP field | IP never matched even when response was non-empty | Replaced `json:"ip"` with `primaryIPv4Address` + `ips[]` fallback per `FreeNodeInformation` spec |
+| `?ips=` filter excluded queried node | Server omits `connectedTo:true` node from filtered results; 3 of 4 nodes perpetually "missing" | Removed filter entirely; fetch all free nodes, match client-side |
+
+#### `POST /v2/clusters` — `enableEncryption` rejected as `false`
+
+The 7.4.x firmware treats `enableEncryption` as a required field and rejects `false` with
+`"enableEncryption in body is required"`. The provider now always sends `true` — the field value is
+a firmware constraint, not a user choice. Encryption key behaviour is still controlled via
+`virtualClusterParams.encryptionConfig`.
+
+#### `waitForClusterActive` — nil/error handling
+
+Errors returned by `GetClusterStatus` were silently swallowed (fell through without sleep or retry).
+Now separately handled: errors → retry with progress message; nil status → retry with progress message.
+
+### Added
+
+#### `deploy.sh` — 5 operation modes
+
+`deploy.sh` now accepts an optional first argument:
+
+| Mode | Command | What it does |
+|------|---------|--------------|
+| full *(default)* | `./deploy.sh` | vm_deploy → boot wait → cluster_init |
+| vms | `./deploy.sh vms` | Phase 1 only: deploy VMs via vSphere |
+| cluster | `./deploy.sh cluster` | Phase 2 only: run cluster_init (no vSphere credential needed) |
+| destroy | `./deploy.sh destroy` | Safe reverse-order teardown: cluster state first, then VMs. Requires `YES` confirmation |
+| destroy-vms | `./deploy.sh destroy-vms` | Destroy VMs only. Requires `YES` confirmation |
+
+A tfvars file can be passed as the second argument: `./deploy.sh cluster my-env.tfvars`
+
+#### `waitForFreeNodes` — progress messages and better timeouts
+
+- Timeout increased from 600 s → 1200 s (20 min) — OVA boot + iris startup on slow storage consistently takes 12–15 min
+- `progress()` helper: writes a timestamped line to `os.Stderr` every 2 minutes during both polling loops; Terraform streams provider stderr in real time, so messages appear alongside "Still creating…" heartbeats
+- Phase 1 (API unreachable): message includes the last connection error
+- Phase 2 (API reachable, nodes not free): message shows `ready N/total, still waiting: [IPs]`
+
+#### `waitForClusterActive` — operation name in progress and timeout messages
+
+- Progress message now includes `ClusterStatus.currentOperation` value (e.g. `operation: Create`)
+- Timeout error message now includes last operation name for faster diagnosis
+
+#### Bob skill — `.bob/skills/dataprotect-iac/SKILL.md`
+
+A workspace-scoped Bob skill providing instant context on the project architecture, live debugging
+commands, known firmware quirks, and workflow guidance. Activates automatically when asking
+questions about the cluster deployment.
+
+### Changed
+
+- `cluster_init/variables.tf`: removed `ssh_password` variable (no longer needed for create); added `metadata_fault_tolerance`; `support_password` now Optional with `default = ""`
+- `cluster_init/main.tf`: removed `ssh_host`, `ssh_password`, `ssh_wait_max_seconds` resource attributes; added `metadata_fault_tolerance`; `support_password` moved to end with "scale-up only" annotation
+- `terraform.tfvars` / `example.tfvars`: removed `TF_VAR_ssh_password` references; updated `hostname` comment to reference REST API
+- `README.md`: updated for REST-only create, corrected variable reference (removed `ssh_password`, added `metadata_fault_tolerance`), added `deploy.sh` modes section, added three new troubleshooting entries, corrected pre-flight script path to `_legacy_cluster_create/`
+- `ARCHITECTURE.md`: cluster_init phase description updated to reflect REST create
+- All 4 pre-built provider binaries rebuilt
+
+### REST API surface confirmed on 7.4.x
+
+| Operation | Method | Endpoint | Notes |
+|-----------|--------|----------|-------|
+| Auth token | POST | `/v2/access-tokens` | |
+| **Create cluster** | **POST** | **`/v2/clusters`** | `enableEncryption` must be `true` on 7.4.x |
+| Read cluster | GET | `/v2/clusters` | |
+| Update cluster | PUT | `/v2/clusters` | DNS, NTP, domains |
+| Poll status | GET | `/v2/clusters/status` | `currentOperation` is CamelCase string |
+| List nodes | GET | `/v2/clusters/nodes` | |
+| **List free nodes** | **GET** | **`/v2/clusters/nodes/free`** | No `?ips=` filter — use unfiltered |
+| Remove node | POST | `/v2/nodes/{id}/remove` | REST — no SSH |
+
+---
+
+
+## [2.1.0] — 2025-07-15
+
+Replaces the official `cohesity/cohesity` provider with a custom
+`ibm-storage-defender/dataprotect` provider that uses `iris_cli cluster create` — the correct
+on-premises VMware Virtual Edition command. The NGCE provider used `iris_cli cloud-create` which
+fails on-premises with `"This is not a cloud node"`.
+
+### Breaking changes
+
+- `cluster_init/versions.tf` now requires `ibm-storage-defender/dataprotect ~> 1.0`
+  instead of `cohesity/cohesity ~> 2.1`
+- `cohesity_ngce_cluster` resource replaced by `dataprotect_cluster`
+- Provider credentials changed:
+  - Removed: `cohesity_node_ip`, `cohesity_username`, `cohesity_password`, `cohesity_support_password`
+  - Added: `ssh_password` (default `Cohe$1ty`), `support_password` (required), `admin_password` (default `admin`)
+- `metadata_fault_tolerance` and `add_apps` variables removed (NGCE-only; not valid for on-premises VE)
+- `cluster_create/` renamed to `_legacy_cluster_create/` and marked deprecated
+
+### Added
+
+#### Custom provider: `terraform-provider-dataprotect`
+
+- New Go Terraform provider at `terraform-provider-dataprotect/` with source path
+  `ibm-storage-defender/dataprotect`
+- **`dataprotect_cluster`** resource with full CRUD + Import lifecycle:
+  - **Create**: SSH to node-01 as `cohesity/Cohe$1ty`; polls `iris_cli cluster status` until
+    `"is not part of a cluster"`; runs `iris_cli cluster create` with correct on-premises
+    parameters; polls REST `GET /v2/clusters/status` until `currentOperation` is absent/idle;
+    stores cluster ID in Terraform state
+  - **Read**: REST `GET /v2/clusters` + `GET /v2/clusters/nodes`; populates `cluster_id` and
+    `node_ip_map`; on HTTP 404 removes resource from state (triggers re-create on next plan)
+  - **Update (node add)**: SSH as `support/<support_password>`; runs
+    `iris_cli cluster add-nodes node-ips=<ip1,ip2,...>` (multiple IPs batched in one call)
+  - **Update (node remove)**: REST `POST /v2/nodes/{id}/remove` with `{cancel: false}`; nodeId
+    from `node_ip_map` in state — **no SSH required for node removal**
+  - **Delete**: removes resource from Terraform state only (clusters cannot be safely destroyed
+    via API; destroy VMs via `vm_deploy` after running `terraform destroy` on `cluster_init`)
+  - **Import**: `terraform import dataprotect_cluster.cluster <node-ip>`
+- No `sshpass` dependency — SSH handled by `golang.org/x/crypto/ssh` inside the provider binary
+- Two new bug-fixes vs v1.0 `locals.tf`:
+  - `enable-software-encryption=true` (was `enable_encryption=true` — wrong flag name)
+  - `rotation-period-days=N` (was `encryption-rotation-days=N` — wrong flag name)
+- `vips` parameter supported at cluster creation time (no post-create step needed)
+- Pre-built binaries in `terraform-provider-dataprotect/dist/` for `linux_amd64`, `linux_arm64`,
+  `darwin_amd64`, `darwin_arm64`
+- `terraform-provider-dataprotect/build.sh` for cross-compilation
+- `install-provider.sh` — installs the correct platform binary into `~/.terraform.d/plugins/`
+
+#### REST API surface (from `cluster_v2_api.yaml`)
+
+All REST operations verified against the live cluster OpenAPI spec at `https://10.33.3.30/docs/api/v2-new`:
+
+| Operation | Method | Endpoint |
+|-----------|--------|----------|
+| Authentication | POST | `/v2/access-tokens` |
+| Read cluster config | GET | `/v2/clusters` |
+| Update cluster config | PUT | `/v2/clusters` |
+| Poll cluster status | GET | `/v2/clusters/status` |
+| List nodes (node_ip_map) | GET | `/v2/clusters/nodes` |
+| Remove node | POST | `/v2/nodes/{id}/remove` |
+
+### Removed
+
+- `cohesity/cohesity` provider dependency (`cohesity_ngce_cluster` resource)
+- `metadata_fault_tolerance` variable (NGCE-only attribute)
+- `add_apps` variable (NGCE-only attribute)
+
+---
+
+
+## [2.0.0] — 2025-07-14
+
+Major architectural revision. The single monolithic Terraform module is replaced by two
+independent modules driven by a single shared `terraform.tfvars`.
+
+### Breaking changes
+
+- Directory layout changed: `cluster_create/` is superseded by `vm_deploy/` and `cluster_init/`
+  (the old `cluster_create/` directory is retained for reference but is no longer the active module)
+- `issue_cluster_create_cmd`, `post_boot_wait`, `cluster_fqdn`, `cluster_vips`,
+  `enable_encryption`, `encryption_rotation_days` variables removed from the active modules
+- `sshpass` is no longer a required dependency
+
+### Added
+
+#### Two-module structure
+
+- **`vm_deploy/`** — vSphere-only module. Deploys node VMs from a Content Library OVA.
+  Unchanged VM deployment logic; `vsphere_virtual_machine`, disk layout, OVF env injection
+  all preserved from v1.0.0.
+- **`cluster_init/`** — cohesity-provider-only module. Creates and manages the Cohesity
+  cluster using the official `cohesity/cohesity ~> 2.1` Terraform provider.
+  - Uses `cohesity_ngce_cluster` resource with proper CRUD lifecycle
+  - Cluster ID stored in Terraform state; drift-detected via `/v2/clusters` REST API on every plan
+  - Node add/remove (`terraform apply` with updated `node_ips`) handled natively by the provider
+  - Requires `cohesity_support_password` (min 14 chars, complexity enforced by provider)
+- **`example.tfvars`** (top-level) — single shared variable file consumed by both modules.
+  Terraform silently ignores keys not declared in the active module, so one file drives both.
+- **`deploy.sh`** — convenience shell wrapper that runs `vm_deploy` then `cluster_init` in the
+  correct order with an appropriate boot-wait between phases.
+- Scale-up / scale-down documented with explicit safe ordering: `vm_deploy` first for scale-up;
+  `cluster_init` first for scale-down (eject before destroy).
+
+### Removed
+
+- `null_resource.post_boot_commands` — SSH polling loop using `sshpass`
+- `null_resource.execute_cluster_create_command` — SSH `iris_cli cluster create` invocation
+- `null_resource.print_cluster_create_command` — manual command echo
+- `sshpass` binary dependency
+- `issue_cluster_create_cmd`, `post_boot_wait`, `cluster_fqdn`, `cluster_vips`,
+  `enable_encryption`, `encryption_rotation_days` variables
+
+### Why
+
+The previous `null_resource` + `sshpass` approach had two fundamental problems:
+1. `sshpass` exposed the default node password in shell process arguments
+2. `null_resource` triggers record intent, not achieved state — a partially failed cluster
+   create would leave the resource marked as "created" with no recovery path in Terraform
+
+The `cohesity_ngce_cluster` resource stores the cluster ID in Terraform state and reads live
+cluster state via the Cohesity REST API on every `terraform plan`, providing proper idempotency.
+The two-module split enforces the correct sequencing for scale operations: VM deployment and
+cluster lifecycle are independent concerns with independent state files.
+
+---
+
+
 ## [1.0.0] — 2025-07-10
 
 > **Note:** `metadata_disk_size_gb` default raised from 32 GiB to 200 GiB.

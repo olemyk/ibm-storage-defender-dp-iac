@@ -1,0 +1,154 @@
+###############################################################################
+# IBM Storage Defender Data Protect — VMware Cluster Deployment
+# Shared variable values — used by BOTH vm_deploy and cluster_init modules.
+#
+# Usage:
+#   cd vm_deploy    && terraform apply -var-file=../terraform.tfvars
+#   cd cluster_init && terraform apply -var-file=../terraform.tfvars
+#
+# Terraform reads only the variables declared in each module. Any key in this
+# file that is not declared in the active module is silently ignored — so a
+# single file covers both modules without duplication.
+###############################################################################
+
+###############################################################################
+# vCenter Connection  (vm_deploy only)
+###############################################################################
+
+vsphere_server = "vcenter.example.com"
+vsphere_user   = "administrator@vsphere.local"
+# Set via env var — never store plaintext passwords:
+#   export TF_VAR_vsphere_password="YourVCenterPassword"
+vsphere_allow_unverified_ssl = false
+
+###############################################################################
+# dataprotect Provider Credentials  (cluster_init only)
+#
+# admin_password   — Cohesity REST API admin password.
+#                    Default on a fresh OVA is "admin". Cohesity forces a change
+#                    on first login; update this value after that and re-run:
+#                      terraform refresh -var-file=../terraform.tfvars
+# support_password — SSH 'support' user password; only needed for node scale-up.
+#
+# Set sensitive values via environment variables — never store plaintext here:
+#   export TF_VAR_admin_password="YourSecurePassword"
+#   export TF_VAR_support_password="YourPass14+"       # only needed for node scale-up
+###############################################################################
+
+# support_password = ""      # optional; only for scale-up; set via TF_VAR_support_password
+# admin_password   = "admin" # default;  set via TF_VAR_admin_password
+
+###############################################################################
+# VMware Placement  (vm_deploy only)
+###############################################################################
+
+datacenter               = "DC1"
+cluster_compute_resource = "Cluster1"
+resource_pool            = ""            # leave empty for cluster root pool
+datastore                = ["vsanDatastore"]
+host_system              = "esx-host.example.com"
+vm_folder                = "IBM-Storage-Defender"
+
+###############################################################################
+# Content Library  (vm_deploy only)
+# Upload OVA once:
+#   govc library.create cohesity-ova-library
+#   govc library.import cohesity-ova-library /path/to/cohesity-esx-cluster-16-7.4.0_xx.ova
+###############################################################################
+
+content_library_name      = "cohesity-ova-library"
+content_library_item_name = "cohesity-esx-cluster-16-7.4.0_xx"
+
+###############################################################################
+# Deployment Mode  (vm_deploy only)
+###############################################################################
+
+deployment_mode = "clustered"
+
+###############################################################################
+# Node Definition  (both modules)
+# node_ips, num_nodes, subnet_mask, and gateway are shared — they are used by
+# vm_deploy for OVF network injection and by cluster_init for Cohesity config.
+###############################################################################
+
+resource_name_prefix = "defender-prod"
+num_nodes            = 3
+
+node_ips = [
+  "192.168.10.11",
+  "192.168.10.12",
+  "192.168.10.13",
+]
+
+subnet_mask = "255.255.255.0"
+gateway     = "192.168.10.1"
+
+# VM hardware (vm_deploy only)
+num_cpus  = 24
+memory_mb = 64000
+
+###############################################################################
+# Primary Network  (vm_deploy only)
+###############################################################################
+
+frontend_network = "VM Network"
+
+###############################################################################
+# Secondary (Backend) Network — Optional  (vm_deploy only)
+###############################################################################
+
+enable_secondary_network = false
+# secondary_network      = "Backend-PG"
+# secondary_node_ips     = ["10.0.10.11","10.0.10.12","10.0.10.13"]
+# secondary_subnet_mask  = "255.255.255.0"
+# secondary_gateway      = "10.0.10.1"
+
+###############################################################################
+# Extra Disks  (vm_deploy only — clustered mode)
+#
+# IBM Data Protect 7.4 User Guide, Chapter 31 — Virtual Edition limits:
+#
+#   Edition │ Metadata disks (max) │ Metadata total │ Data disks (max) │ Data total
+#   ─────────┼──────────────────────┼────────────────┼──────────────────┼───────────
+#   8TB  (S) │          2           │     1 TB       │        8         │    8 TB
+#   16TB (L) │          4           │     2 TB       │        8         │   16 TB
+#
+# IMPORTANT: Only the FIRST metadata disk is auto-assimilated (as PCIeSSD tier)
+# by the OVA firstboot script. Any additional metadata disks you attach here
+# must be manually assimilated AFTER cluster creation:
+#   iris_cli admin> disk assimilate disk-paths=<path> node-id=<id> is-metadata=true
+#
+# Data disk size must be LARGER than metadata disk size.
+# Preferred ratio: data_disk_size / metadata_disk_size <= 16
+# Maximum ratio:   data_disk_size / metadata_disk_size <= 20
+###############################################################################
+
+metadata_disk_count   = 1     # 1 auto-assimilated at firstboot; add more manually post-cluster
+metadata_disk_size_gb = 256   # GiB — min 256, preferred 512, max 1024 (1 TB)
+
+data_disk_count   = 3         # 16TB edition: up to 8 disks, max 16 TB total per node
+data_disk_size_gb = 512       # GiB — min 512, preferred 1024, max 8192 (8 TB)
+                               # must be larger than metadata_disk_size_gb
+
+
+###############################################################################
+# Cluster Configuration  (cluster_init only)
+###############################################################################
+
+cluster_name = "defender-cluster"
+
+# hostname is what Cohesity uses as its own FQDN/VIP identifier.
+# Use node_ips[0] if no VIP is allocated at deployment time.
+hostname = "192.168.10.11"
+
+dns_server_ips = "192.168.10.2,192.168.10.3"
+ntp_servers    = "time1.google.com,time2.google.com"
+domain_names   = "example.local"
+
+# Internal Kubernetes overlay network (cluster_init only)
+# Leave empty to skip. If set, both must be provided.
+apps_subnet      = "192.168.0.0"
+apps_subnet_mask = "255.255.0.0"
+
+# Optional VIPs — set at cluster creation time.
+# cluster_vips = ["192.168.10.35"]
