@@ -210,18 +210,17 @@ govc library.ls /cohesity-ova-library/    # confirm item name
 
 ## 3. Pre-Flight Validation
 
-> The validation script lives in `_legacy_cluster_create/scripts/` (archived from v1.0).
-> It still works as a standalone check tool.
+> The validation script lives in `helper_scripts/`.
 
 ```bash
 cd defender_dp_vmware_cluster
 
 # Auto-read from your terraform.tfvars (recommended)
-./_legacy_cluster_create/scripts/validate_vcenter_environment.sh \
+./helper_scripts/validate_vcenter_environment.sh \
   --tfvars terraform.tfvars
 
 # Explicit flags
-./_legacy_cluster_create/scripts/validate_vcenter_environment.sh \
+./helper_scripts/validate_vcenter_environment.sh \
   --vcenter vcenter.example.com --user administrator@vsphere.local \
   --password "YourPassword" --insecure \
   --datacenter DC1 --cluster Cluster1 --host esx01.example.com \
