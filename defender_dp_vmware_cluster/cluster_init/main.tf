@@ -10,7 +10,7 @@ provider "dataprotect" {
   admin_username       = "admin"
   admin_password       = var.admin_password
   admin_domain         = "LOCAL"
-  # allow_unverified_ssl = true  # uncomment for lab environments with self-signed certs
+  allow_unverified_ssl = var.dataprotect_allow_unverified_ssl
 }
 
 ################################################################################
@@ -35,6 +35,12 @@ resource "dataprotect_cluster" "cluster" {
   # Cluster identity.
   name     = var.cluster_name
   hostname = var.hostname
+
+  # Deployment mode.
+  # "robo"      → single-node Virtual Edition; calls v1 virtual_robo_create.
+  # "clustered" → multi-node Virtual Edition; calls POST /v2/clusters.
+  # Must match the deployment_mode used in vm_deploy.
+  deployment_mode = var.deployment_mode
 
   # Node membership.
   node_ips = var.node_ips

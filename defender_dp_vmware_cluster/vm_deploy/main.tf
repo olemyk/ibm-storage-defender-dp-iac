@@ -4,7 +4,32 @@
 
 locals {
   node_indices = range(var.num_nodes)
-  is_clustered = var.deployment_mode == "clustered"
+
+  # Both "clustered" and "robo" modes require metadata + data disks so the OVA
+  # firstboot can assimilate them. "robo" is a single-node Virtual Edition
+  # cluster (ROBO = Remote Office/Branch Office per IBM User Guide Ch.31) and
+  # needs the same disk tiers as a multi-node cluster to store backup data.
+  needs_extra_disks = var.deployment_mode == "clustered" || var.deployment_mode == "robo"
+
+  # OVA selection by deployment mode.
+  #
+  # ROBO and Clustered editions are SEPARATE OVA files in IBM Passport Advantage:
+  #   ROBO (single-node):  cohesity-esx-7.4_release-20260326_e7bbc9e1.ova   (part M12KLEN)
+  #   Clustered 8 TB:      cohesity-esx-cluster-7.4_release-20260326_e7bbc9e1.ova   (M12KNEN)
+  #   Clustered 16 TB:     cohesity-esx-cluster-16-7.4_release-20260326_e7bbc9e1.ova (M12KPEN)
+  #
+  # Using the clustered OVA for a ROBO deployment causes virtual_robo_create to
+  # fail with "Required Number of Nodes not present" because the clustered OVA
+  # registers its node differently in the internal free-node cache.
+  #
+  # Resolution order for ROBO mode:
+  #   1. robo_content_library_item_name (if set) — the dedicated ROBO OVA
+  #   2. content_library_item_name — fallback (use only if robo OVA not uploaded yet)
+  ova_item_name = (
+    var.deployment_mode == "robo" && var.robo_content_library_item_name != ""
+    ? var.robo_content_library_item_name
+    : var.content_library_item_name
+  )
 
   node_names = [
     for i in local.node_indices :
@@ -74,7 +99,7 @@ locals {
   # scsi_controller_count is always 3 in clustered mode (ctrls 0, 1, 2).
   ##############################################################################
 
-  clustered_node_disk_layout = local.is_clustered ? {
+  clustered_node_disk_layout = local.needs_extra_disks ? {
     for node_index in local.node_indices :
     node_index => concat(
       # Controller 0 — boot disk at SCSI(0:0).
@@ -177,7 +202,7 @@ data "vsphere_content_library" "ova_library" {
 }
 
 data "vsphere_content_library_item" "ova_item" {
-  name       = var.content_library_item_name
+  name       = local.ova_item_name
   library_id = data.vsphere_content_library.ova_library.id
   type       = "ovf"
 }
@@ -208,7 +233,7 @@ resource "vsphere_virtual_machine" "node" {
 
   wait_for_guest_ip_timeout  = 0
   wait_for_guest_net_timeout = 0
-  scsi_controller_count      = local.is_clustered ? 3 : 1
+  scsi_controller_count      = local.needs_extra_disks ? 3 : 1
 
   network_interface {
     network_id   = data.vsphere_network.frontend.id
@@ -224,7 +249,7 @@ resource "vsphere_virtual_machine" "node" {
   }
 
   dynamic "disk" {
-    for_each = local.is_clustered ? local.clustered_node_disk_layout[count.index] : [
+    for_each = local.needs_extra_disks ? local.clustered_node_disk_layout[count.index] : [
       { label = "disk0", size_gb = var.boot_disk_size_gb, unit_number = 0 }
     ]
     content {

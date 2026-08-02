@@ -24,6 +24,12 @@ variable "vsphere_allow_unverified_ssl" {
   default     = false
 }
 
+variable "dataprotect_allow_unverified_ssl" {
+  description = "(cluster_init only) Allow unverified TLS certificates for the Cohesity cluster REST API."
+  type        = bool
+  default     = true
+}
+
 ################################################################################
 # VMware Placement Variables
 ################################################################################
@@ -99,10 +105,28 @@ EOT
 
 variable "content_library_item_name" {
   description = <<EOT
-Name of the Content Library item (OVA/OVF template) to deploy VMs from.
-Example: "cohesity-esx-cluster-16-7.4.0_xx"
+Name of the Content Library item for CLUSTERED mode OVA (3-node editions).
+IBM Passport Advantage part M12KPEN / M12KNEN:
+  "cohesity-esx-cluster-16-7.4_release-20260326_e7bbc9e1"   (16 TB Large)
+  "cohesity-esx-cluster-7.4_release-20260326_e7bbc9e1"      (8 TB Small)
+Used when deployment_mode = "clustered".
 EOT
   type        = string
+  default     = ""
+}
+
+variable "robo_content_library_item_name" {
+  description = <<EOT
+Name of the Content Library item for the ROBO single-node Virtual Edition OVA.
+IBM Passport Advantage part M12KLEN:
+  "cohesity-esx-7.4_release-20260326_e7bbc9e1"
+This is a DIFFERENT OVA from the clustered edition. The ROBO OVA registers
+itself in the internal free-node cache as a ROBO-capable node, which is required
+for POST /v2/clusters to route correctly to virtual_robo_create.
+Used when deployment_mode = "robo". Leave empty to fall back to content_library_item_name.
+EOT
+  type        = string
+  default     = ""
 }
 
 ################################################################################
@@ -135,8 +159,8 @@ EOT
 
 variable "deployment_mode" {
   description = <<EOT
-"clustered" — standard HA cluster (1, 3, or 4+ nodes). Extra disks attached.
-"robo"      — ROBO access-node deployment. No extra disks.
+"clustered" — multi-node HA Virtual Edition cluster. Metadata + data disks attached.
+"robo"      — single-node Virtual Edition (ROBO) cluster. Same disk layout as clustered.
 EOT
   type        = string
 
@@ -397,4 +421,23 @@ variable "apps_subnet_mask" {
   description = "(cluster_init only) Subnet mask for the internal Kubernetes overlay network."
   type        = string
   default     = ""
+}
+
+variable "admin_password" {
+  description = "(cluster_init only) Admin password. Pass-through to suppress undeclared-variable warning when using shared terraform.tfvars."
+  type        = string
+  sensitive   = true
+  default     = ""
+}
+
+variable "cluster_vips" {
+  description = "(cluster_init only) Optional cluster VIP addresses. Pass-through to suppress undeclared-variable warning when using shared terraform.tfvars."
+  type        = list(string)
+  default     = []
+}
+
+variable "metadata_fault_tolerance" {
+  description = "(cluster_init only) Metadata fault tolerance. Pass-through to suppress undeclared-variable warning when using shared terraform.tfvars."
+  type        = number
+  default     = -1
 }

@@ -27,7 +27,7 @@
 #     13. NTP server reachability (UDP/123 with ping fallback)
 #     14. DNS resolution of vCenter hostname from this machine
 #     15. Cluster hostname reachability (new key — vipHostName in Cohesity config)
-#     16. apps_subnet / apps_subnet_mask present for clustered deployments
+#     16. apps_subnet / apps_subnet_mask present (required for all deployment modes)
 #     17. SSH reachability of node IPs (optional, --ssh-check)
 #     18. vSwitch/dvSwitch port group promiscuous mode advisory
 #
@@ -307,13 +307,9 @@ for i in "${!SECONDARY_NODE_IPS[@]}"; do SECONDARY_NODE_IPS[$i]="${SECONDARY_NOD
 for i in "${!CLUSTER_VIPS[@]}";       do CLUSTER_VIPS[$i]="${CLUSTER_VIPS[$i]// /}";           done
 
 # Disk space requirements
-# clustered: boot + (metadata_count * metadata_gb) + (data_count * data_gb) per node
-# robo:      boot only
-if [[ "$DEPLOYMENT_MODE" == "clustered" ]]; then
-  DISK_PER_NODE_GB=$(( BOOT_DISK_GB + (METADATA_DISK_COUNT * METADATA_DISK_GB) + (DATA_DISK_COUNT * DATA_DISK_GB) ))
-else
-  DISK_PER_NODE_GB="${BOOT_DISK_GB}"
-fi
+# Both "clustered" and "robo" modes attach metadata + data disks (robo = single-node
+# Virtual Edition — it needs the same disk tiers to store backup data).
+DISK_PER_NODE_GB=$(( BOOT_DISK_GB + (METADATA_DISK_COUNT * METADATA_DISK_GB) + (DATA_DISK_COUNT * DATA_DISK_GB) ))
 TOTAL_DISK_GB=$(( DISK_PER_NODE_GB * NUM_NODES ))
 MEMORY_GIB=$(( MEMORY_MB / 1024 ))
 TOTAL_MEMORY_GIB=$(( MEMORY_GIB * NUM_NODES ))
@@ -338,13 +334,9 @@ info "Node IPs        : $(echo "$NODE_IPS_RAW" | tr ',' ' ')"
 printf "\n"
 info "Disk layout per node (${DEPLOYMENT_MODE}):"
 info "  Boot disk        : ${BOOT_DISK_GB} GiB  (OVA root OS disk, thick-provisioned)"
-if [[ "$DEPLOYMENT_MODE" == "clustered" ]]; then
-  info "  Metadata disk(s) : ${METADATA_DISK_COUNT} x ${METADATA_DISK_GB} GiB  (Cohesity cluster metadata — Independent Persistent)"
-  info "  Data disk(s)     : ${DATA_DISK_COUNT} x ${DATA_DISK_GB} GiB  (Cohesity backup data storage — Independent Persistent)"
-  info "  Total per node   : ${DISK_PER_NODE_GB} GiB"
-else
-  info "  Total per node   : ${BOOT_DISK_GB} GiB  (ROBO mode — no extra disks added)"
-fi
+info "  Metadata disk(s) : ${METADATA_DISK_COUNT} x ${METADATA_DISK_GB} GiB  (Cohesity cluster metadata — Independent Persistent)"
+info "  Data disk(s)     : ${DATA_DISK_COUNT} x ${DATA_DISK_GB} GiB  (Cohesity backup data storage — Independent Persistent)"
+info "  Total per node   : ${DISK_PER_NODE_GB} GiB"
 info "Total disk needed: ${TOTAL_DISK_GB} GiB across ${#DATASTORES[@]} datastore(s)"
 printf "\n"
 
@@ -494,23 +486,21 @@ else
   fail "Datastore space: only ${TOTAL_FREE_GIB} GiB free, need ${TOTAL_DISK_GB} GiB for ${NUM_NODES} nodes"
 fi
 
-# Metadata disk minimum — Cohesity cluster create enforces >= 150 GiB for metadata disks.
-# Surface the error here so it is caught before a 15-25 minute deployment attempt.
-if [[ "$DEPLOYMENT_MODE" == "clustered" ]]; then
-  METADATA_MIN_GIB=150
-  if [[ $METADATA_DISK_GB -ge $METADATA_MIN_GIB ]]; then
-    pass "Metadata disk size: ${METADATA_DISK_GB} GiB >= ${METADATA_MIN_GIB} GiB (Cohesity minimum)"
-  else
-    fail "Metadata disk size: ${METADATA_DISK_GB} GiB < ${METADATA_MIN_GIB} GiB minimum enforced by Cohesity cluster create"
-    info "  Set metadata_disk_size_gb >= 150 in terraform.tfvars (recommended: 200)"
-  fi
-  DATA_MIN_GIB=150
-  if [[ $DATA_DISK_GB -ge $DATA_MIN_GIB ]]; then
-    pass "Data disk size: ${DATA_DISK_GB} GiB >= ${DATA_MIN_GIB} GiB (Cohesity minimum)"
-  else
-    fail "Data disk size: ${DATA_DISK_GB} GiB < ${DATA_MIN_GIB} GiB minimum enforced by Cohesity cluster create"
-    info "  Set data_disk_size_gb >= 150 in terraform.tfvars (recommended: 200)"
-  fi
+# Metadata/data disk minimums — Cohesity cluster create enforces >= 150 GiB.
+# Applies to both clustered and robo modes (both attach extra disks).
+METADATA_MIN_GIB=150
+if [[ $METADATA_DISK_GB -ge $METADATA_MIN_GIB ]]; then
+  pass "Metadata disk size: ${METADATA_DISK_GB} GiB >= ${METADATA_MIN_GIB} GiB (Cohesity minimum)"
+else
+  fail "Metadata disk size: ${METADATA_DISK_GB} GiB < ${METADATA_MIN_GIB} GiB minimum enforced by Cohesity cluster create"
+  info "  Set metadata_disk_size_gb >= 150 in terraform.tfvars (recommended: 200)"
+fi
+DATA_MIN_GIB=150
+if [[ $DATA_DISK_GB -ge $DATA_MIN_GIB ]]; then
+  pass "Data disk size: ${DATA_DISK_GB} GiB >= ${DATA_MIN_GIB} GiB (Cohesity minimum)"
+else
+  fail "Data disk size: ${DATA_DISK_GB} GiB < ${DATA_MIN_GIB} GiB minimum enforced by Cohesity cluster create"
+  info "  Set data_disk_size_gb >= 150 in terraform.tfvars (recommended: 200)"
 fi
 
 ###############################################################################
@@ -790,26 +780,23 @@ fi
 ###############################################################################
 hdr "16. Apps Subnet (Internal Kubernetes Overlay)"
 
-if [[ "$DEPLOYMENT_MODE" == "clustered" ]]; then
-  if [[ -n "$APPS_SUBNET" && -n "$APPS_SUBNET_MASK" ]]; then
-    pass "apps_subnet set: ${APPS_SUBNET} / ${APPS_SUBNET_MASK}"
-    # Warn if apps_subnet overlaps with the node subnet (basic heuristic)
-    APPS_FIRST_OCTET=$(echo "$APPS_SUBNET" | cut -d. -f1)
-    NODE_FIRST_OCTET=$(echo "${NODE_IPS[0]:-0}" | cut -d. -f1)
-    if [[ "$APPS_FIRST_OCTET" == "$NODE_FIRST_OCTET" ]]; then
-      warn "apps_subnet ${APPS_SUBNET} may overlap with node network ${NODE_IPS[0]} — verify there is no conflict"
-      warn "  Recommended: use an RFC 1918 range that does not overlap with your node or gateway subnet"
-    fi
-  elif [[ -n "$APPS_SUBNET" || -n "$APPS_SUBNET_MASK" ]]; then
-    fail "apps_subnet and apps_subnet_mask must both be set or both be empty (got: subnet='${APPS_SUBNET}' mask='${APPS_SUBNET_MASK}')"
-    info "  Both are required by POST /v2/clusters (Cohesity 7.4.x enforces this)"
-  else
-    warn "apps_subnet / apps_subnet_mask not set — required for Cohesity 7.4.x cluster create"
-    info "  Set apps_subnet and apps_subnet_mask in terraform.tfvars"
-    info "  Example: apps_subnet = \"192.168.0.0\"  apps_subnet_mask = \"255.255.0.0\""
+# apps_subnet is required by POST /v2/clusters for both clustered and robo modes.
+if [[ -n "$APPS_SUBNET" && -n "$APPS_SUBNET_MASK" ]]; then
+  pass "apps_subnet set: ${APPS_SUBNET} / ${APPS_SUBNET_MASK}"
+  # Warn if apps_subnet overlaps with the node subnet (basic heuristic)
+  APPS_FIRST_OCTET=$(echo "$APPS_SUBNET" | cut -d. -f1)
+  NODE_FIRST_OCTET=$(echo "${NODE_IPS[0]:-0}" | cut -d. -f1)
+  if [[ "$APPS_FIRST_OCTET" == "$NODE_FIRST_OCTET" ]]; then
+    warn "apps_subnet ${APPS_SUBNET} may overlap with node network ${NODE_IPS[0]} — verify there is no conflict"
+    warn "  Recommended: use an RFC 1918 range that does not overlap with your node or gateway subnet"
   fi
+elif [[ -n "$APPS_SUBNET" || -n "$APPS_SUBNET_MASK" ]]; then
+  fail "apps_subnet and apps_subnet_mask must both be set or both be empty (got: subnet='${APPS_SUBNET}' mask='${APPS_SUBNET_MASK}')"
+  info "  Both are required by POST /v2/clusters (Cohesity 7.4.x enforces this)"
 else
-  info "  ROBO deployment mode — apps_subnet not required"
+  warn "apps_subnet / apps_subnet_mask not set — required for Cohesity 7.4.x cluster create"
+  info "  Set apps_subnet and apps_subnet_mask in terraform.tfvars"
+  info "  Example: apps_subnet = \"192.168.0.0\"  apps_subnet_mask = \"255.255.0.0\""
 fi
 
 ###############################################################################

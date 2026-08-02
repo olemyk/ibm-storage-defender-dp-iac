@@ -9,27 +9,30 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
 	"github.com/ibm-storage-defender/terraform-provider-dataprotect/internal/client"
 )
 
 const (
 	// postCreatePollMax is how long to wait for the cluster to become active after create.
-	postCreatePollMax = 1800
+	postCreatePollMax = 2400
 	postCreatePoll    = 30 * time.Second
 
 	// initialTokenPollMax is how long to wait for the Cohesity REST API to become
 	// reachable on a freshly deployed OVA node. Kept separate from freeNodePollMax
 	// so the two sequential phases can be tuned independently.
-	// 20 minutes: iris service startup on slow vSAN storage consistently takes 12–15 min.
-	initialTokenPollMax = 1200
+	// 40 minutes: the ROBO OVA (cohesity-esx--7.4.0_xx) consistently takes 25–35 min
+	// on first boot to start the iris service. The clustered OVA is faster (~15 min)
+	// but we use the same (larger) timeout for both to avoid spurious failures.
+	initialTokenPollMax = 2400
 
 	// initialTokenPoll is the sleep interval between token-availability checks.
 	// Separate from freeNodePoll so the two phases can be tuned independently.
 	initialTokenPoll = 30 * time.Second
 
 	// freeNodePollMax is how long to wait for all nodes to appear as free before create.
-	// 20 minutes: OVA boot + iris startup can take 15+ min on slow storage.
-	freeNodePollMax = 1200
+	// 40 minutes: consistent with initialTokenPollMax for ROBO OVA slow boot.
+	freeNodePollMax = 2400
 	freeNodePoll    = 30 * time.Second
 
 	// nodeJoinPoll is the sleep interval between node-join status checks.
@@ -159,11 +162,10 @@ func resourceCluster() *schema.Resource {
 			// determines the key rotation schedule. Setting enable_encryption=false
 			// skips the encryptionConfig block (API default key settings apply).
 			"enable_encryption": {
-				Type:        schema.TypeBool,
-				Optional:    true,
-				Default:     false,
-				Computed:    true,
-				ForceNew:    true,
+				Type:     schema.TypeBool,
+				Optional: true,
+				Default:  false,
+				ForceNew: true,
 				Description: "Include explicit encryptionConfig in virtualClusterParams. " +
 					"The Cohesity API always enables encryption; this field controls whether " +
 					"the key rotation schedule (encryption_rotation_days) is sent. " +
@@ -174,6 +176,17 @@ func resourceCluster() *schema.Resource {
 				Optional:    true,
 				Default:     90,
 				Description: "DEK rotation interval in days. Only used when enable_encryption=true.",
+			},
+			// ── Deployment mode ───────────────────────────────────────────
+			"deployment_mode": {
+				Type:         schema.TypeString,
+				Optional:     true,
+				ForceNew:     true,
+				Default:      "clustered",
+				ValidateFunc: validation.StringInSlice([]string{"robo", "clustered"}, false),
+				Description: "Deployment mode: \"robo\" for single-node Virtual Edition (calls v1 " +
+					"virtual_robo_create directly), \"clustered\" for multi-node (calls POST /v2/clusters). " +
+					"Must match deployment_mode in vm_deploy.",
 			},
 			// ── Metadata fault tolerance ─────────────────────────────────
 			"metadata_fault_tolerance": {
@@ -273,39 +286,57 @@ func resourceClusterCreate(d *schema.ResourceData, meta interface{}) error {
 	}
 
 	// Step 3 — build and POST the cluster create request.
-	req, err := buildCreateClusterRequest(d, nodeConfigs)
-	if err != nil {
-		return fmt.Errorf("building cluster create request: %w", err)
-	}
-	result, err := client.CreateCluster(pm.NodeIP, token, req, pm.AllowUnverifiedSSL)
-	if err != nil {
-		return fmt.Errorf("POST /v2/clusters failed: %w", err)
-	}
+	// ROBO (single-node Virtual Edition) uses the v1 virtual_robo_create endpoint
+	// directly; multi-node uses POST /v2/clusters.
+	deploymentMode := d.Get("deployment_mode").(string)
+	var postClusterID string
 
-	// Step 4 — set the resource ID immediately using the ID returned by POST
-	// /v2/clusters. This must happen BEFORE any error return below so that
-	// Terraform persists the cluster ID in state even if subsequent checks
-	// fail (e.g. unhealthy nodes). Without this, a partial failure leaves the
-	// real cluster orphaned from Terraform state, requiring manual import (H-3).
-	postClusterID := fmt.Sprintf("%d", result.ID)
-	if postClusterID != "0" {
-		d.SetId(postClusterID)
-		if err := d.Set("cluster_id", postClusterID); err != nil {
-			return fmt.Errorf("setting cluster_id: %w", err)
+	if deploymentMode == "robo" {
+		roboReq, err := buildRoboCreateRequest(d, nodeConfigs)
+		if err != nil {
+			return fmt.Errorf("building robo create request: %w", err)
 		}
-	}
+		if err := client.CreateRoboCluster(pm.NodeIP, token, roboReq, pm.AllowUnverifiedSSL); err != nil {
+			return fmt.Errorf("POST virtual_robo_create failed: %w", err)
+		}
+		// virtual_robo_create returns immediately (no cluster ID in response).
+		// Mark the resource as existing so Terraform persists the create even if
+		// waitForClusterActive below fails (connectivity loss during the 25-35 min
+		// boot window). The real cluster ID is set by waitForClusterActive.
+		d.SetId("pending")
+		postClusterID = "0"
+	} else {
+		req, err := buildCreateClusterRequest(d, nodeConfigs)
+		if err != nil {
+			return fmt.Errorf("building cluster create request: %w", err)
+		}
+		result, err := client.CreateCluster(pm.NodeIP, token, req, pm.AllowUnverifiedSSL)
+		if err != nil {
+			return fmt.Errorf("POST /v2/clusters failed: %w", err)
+		}
 
-	// Report unhealthy nodes. The cluster bringup for healthy nodes has already
-	// started — return the error so the operator can investigate, but the
-	// resource ID is already set so a re-apply will Read+Update rather than
-	// attempt a duplicate Create.
-	if len(result.UnhealthyNodes) > 0 {
-		msgs := make([]string, len(result.UnhealthyNodes))
-		for i, n := range result.UnhealthyNodes {
-			msgs[i] = fmt.Sprintf("  node %s (id=%d): %s", n.IP, n.ID, n.Message)
+		// Step 4 — set the resource ID immediately using the ID returned by POST
+		// /v2/clusters. This must happen BEFORE any error return below so that
+		// Terraform persists the cluster ID in state even if subsequent checks
+		// fail (e.g. unhealthy nodes). Without this, a partial failure leaves the
+		// real cluster orphaned from Terraform state, requiring manual import (H-3).
+		postClusterID = fmt.Sprintf("%d", result.ID)
+		if postClusterID != "0" {
+			d.SetId(postClusterID)
+			if err := d.Set("cluster_id", postClusterID); err != nil {
+				return fmt.Errorf("setting cluster_id: %w", err)
+			}
 		}
-		return fmt.Errorf("cluster create rejected %d nodes:\n%s",
-			len(result.UnhealthyNodes), strings.Join(msgs, "\n"))
+
+		// Report unhealthy nodes.
+		if len(result.UnhealthyNodes) > 0 {
+			msgs := make([]string, len(result.UnhealthyNodes))
+			for i, n := range result.UnhealthyNodes {
+				msgs[i] = fmt.Sprintf("  node %s (id=%d): %s", n.IP, n.ID, n.Message)
+			}
+			return fmt.Errorf("cluster create rejected %d nodes:\n%s",
+				len(result.UnhealthyNodes), strings.Join(msgs, "\n"))
+		}
 	}
 
 	// Step 5 — poll GET /v2/clusters/status until the cluster is active.
@@ -419,7 +450,10 @@ func waitForFreeNodes(pm *ProviderMeta, desiredIPs []string) ([]client.NodeConfi
 		if len(found) == len(desiredIPs) {
 			configs := make([]client.NodeConfigParams, 0, len(desiredIPs))
 			for _, ip := range desiredIPs {
-				configs = append(configs, client.NodeConfigParams{ID: found[ip], IP: ip})
+				configs = append(configs, client.NodeConfigParams{
+					ID: found[ip],
+					IP: ip,
+				})
 			}
 			return configs, nil
 		}
@@ -521,6 +555,72 @@ func buildCreateClusterRequest(d *schema.ResourceData, nodeConfigs []client.Node
 		EnableEncryption:     true,
 		NetworkConfig:        netCfg,
 		VirtualClusterParams: virtualParams,
+	}, nil
+}
+
+// buildRoboCreateRequest assembles the payload for POST
+// /irisservices/api/v1/nexus/cluster/virtual_robo_create.
+// Schema confirmed from live UI capture on Cohesity 7.4.x ROBO OVA.
+func buildRoboCreateRequest(d *schema.ResourceData, nodeConfigs []client.NodeConfigParams) (client.RoboCreateRequest, error) {
+	dnsServers := splitComma(d.Get("dns_server_ips").(string))
+	ntpServers := splitComma(d.Get("ntp_servers").(string))
+	domainNames := splitComma(d.Get("domain_names").(string))
+	firstNodeIP := d.Get("node_ips").([]interface{})[0].(string)
+
+	// Build nodes list — ROBO always has exactly one node.
+	nodes := make([]client.RoboNodeParam, 0, len(nodeConfigs))
+	for _, n := range nodeConfigs {
+		nodes = append(nodes, client.RoboNodeParam{
+			ID:     n.ID,
+			IP:     n.IP,
+			IPMIIp: "",
+		})
+	}
+
+	// Derive hostname: use the explicit hostname field if it looks like an FQDN,
+	// otherwise synthesise one from cluster name + first domain name.
+	hostname := d.Get("hostname").(string)
+	if hostname == firstNodeIP || !strings.Contains(hostname, ".") {
+		// hostname is a bare IP or a single label — build an FQDN.
+		clusterName := d.Get("name").(string)
+		if len(domainNames) > 0 {
+			hostname = clusterName + "." + domainNames[0]
+		} else {
+			hostname = clusterName + ".local"
+		}
+	}
+
+	// apps subnet — parse "192.168.0.0/16" or separate base + mask fields.
+	appsSubnet := d.Get("apps_subnet").(string)
+	appsSubnetMask := d.Get("apps_subnet_mask").(string)
+
+	// clusterDomain is the first domain name (or empty if none provided).
+	clusterDomain := ""
+	if len(domainNames) > 0 {
+		clusterDomain = domainNames[0]
+	}
+
+	rotationDays := int64(d.Get("encryption_rotation_days").(int))
+
+	return client.RoboCreateRequest{
+		ClusterName:              d.Get("name").(string),
+		NTPServers:               ntpServers,
+		DNSServers:               dnsServers,
+		DomainNames:              domainNames,
+		ClusterGateway:           d.Get("gateway").(string),
+		ClusterSubnetCidrLen:     d.Get("subnet_mask").(string), // dotted-decimal mask
+		EnableSoftwareEncryption: true,                           // always required
+		EnableHardwareEncryption: false,
+		RotationalPolicy:         rotationDays,
+		Nodes:                    nodes,
+		ClusterDomain:            clusterDomain,
+		NodeIP:                   firstNodeIP,
+		Hostname:                 hostname,
+		AppsSubnet:               appsSubnet,
+		AppsSubnetMask:           appsSubnetMask,
+		VIPs:                     []string{},
+		EnableFIPSMode:           true,
+		IPPreference:             1, // 1 = IPv4
 	}, nil
 }
 
@@ -665,11 +765,26 @@ func resourceClusterRead(d *schema.ResourceData, meta interface{}) error {
 	if err := d.Set("name", cluster.Name); err != nil {
 		return fmt.Errorf("setting name: %w", err)
 	}
-	if cluster.NetworkConfig != nil {
-		if err := d.Set("dns_server_ips", strings.Join(cluster.NetworkConfig.DNSServerIPs, ",")); err != nil {
+	// dns_server_ips: ROBO returns DNS at top-level dnsServerIps only;
+	// clustered VE may return it inside networkConfig. Prefer top-level,
+	// fall back to networkConfig.dnsServerIps so both modes work correctly.
+	dnsIPs := cluster.DNSServerIPs
+	if len(dnsIPs) == 0 && cluster.NetworkConfig != nil {
+		dnsIPs = cluster.NetworkConfig.DNSServerIPs
+	}
+	if len(dnsIPs) > 0 {
+		if err := d.Set("dns_server_ips", strings.Join(dnsIPs, ",")); err != nil {
 			return fmt.Errorf("setting dns_server_ips: %w", err)
 		}
-		if err := d.Set("domain_names", strings.Join(cluster.DomainNames, ",")); err != nil {
+	}
+
+	// domain_names: same pattern — top-level first, then networkConfig.
+	domainNames := cluster.DomainNames
+	if len(domainNames) == 0 && cluster.NetworkConfig != nil {
+		domainNames = cluster.NetworkConfig.DomainNames
+	}
+	if len(domainNames) > 0 {
+		if err := d.Set("domain_names", strings.Join(domainNames, ",")); err != nil {
 			return fmt.Errorf("setting domain_names: %w", err)
 		}
 	}

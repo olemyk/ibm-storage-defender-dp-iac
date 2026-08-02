@@ -136,17 +136,23 @@ type AppsSubnet struct {
 
 // Cluster maps to the Cluster definition in the OpenAPI spec.
 // Only the fields needed by the provider are included.
+//
+// NOTE: The v2 API returns DNS server IPs in TWO places depending on cluster type:
+//   - Clustered VE: inside networkConfig.dnsServerIps
+//   - ROBO single-node VE: at the top-level dnsServerIps field only
+// DomainNames similarly may appear at top-level AND inside networkConfig.
+// Both are mapped here; callers should prefer top-level and fall back to NetworkConfig.
 type Cluster struct {
-	ID               int64         `json:"id,omitempty"`
-	Name             string        `json:"name,omitempty"`
-	NodeCount        int32         `json:"nodeCount,omitempty"`
-	DNSServerIPs     []string      `json:"dnsServerIps,omitempty"`
-	DomainNames      []string      `json:"domainNames,omitempty"`
-	NtpServers       []string      `json:"ntpServers,omitempty"`
-	CurrentOperation string        `json:"currentOperation,omitempty"`
-	NetworkConfig    *NetworkConfig `json:"networkConfig,omitempty"`
-	AppsSubnet       *AppsSubnet   `json:"appsSubnet,omitempty"`
-	SoftwareVersion  string        `json:"clusterSoftwareVersion,omitempty"`
+	ID               int64          `json:"id,omitempty"`
+	Name             string         `json:"name,omitempty"`
+	NodeCount        int32          `json:"nodeCount,omitempty"`
+	DNSServerIPs     []string       `json:"dnsServerIps,omitempty"`   // top-level (ROBO + clustered)
+	DomainNames      []string       `json:"domainNames,omitempty"`    // top-level (ROBO + clustered)
+	NtpServers       []string       `json:"ntpServers,omitempty"`
+	CurrentOperation string         `json:"currentOperation,omitempty"`
+	NetworkConfig    *NetworkConfig  `json:"networkConfig,omitempty"`
+	AppsSubnet       *AppsSubnet    `json:"appsSubnet,omitempty"`
+	SoftwareVersion  string         `json:"clusterSoftwareVersion,omitempty"`
 }
 
 // GetCluster calls GET /v2/clusters and returns the cluster configuration.
@@ -317,11 +323,128 @@ func GetFreeNodes(host, token string, insecureSkipVerify bool) ([]FreeNode, erro
 // ────────────────────────────────────────────────────────────────────────────
 
 // NodeConfigParams maps to NodeConfigParams in the OpenAPI spec.
-// Used in ClusterCreateVirtualParams.nodeConfigs.
+// Used in v2 ClusterCreateVirtualParams.nodeConfigs (multi-node clusters only).
+// NOTE: IPMIIp is intentionally absent — the /v2/clusters nodeConfigs spec does
+// not include it and strict deserialisers would reject unknown fields. For ROBO
+// nodes use RoboNodeParam which carries ipmiIp as required by the v1 endpoint.
 type NodeConfigParams struct {
 	ID int64  `json:"id"`
 	IP string `json:"ip"`
 }
+
+// ────────────────────────────────────────────────────────────────────────────
+// ROBO (single-node Virtual Edition) cluster create — v1 internal API
+//
+// The ROBO OVA exposes POST /irisservices/api/v1/nexus/cluster/virtual_robo_create
+// with a flat JSON schema (not the v2 nested networkConfig wrapper).
+// Payload confirmed by intercepting the official UI wizard (DevTools) on 7.4.x:
+//
+//   {
+//     "clusterName":              "defender-cluster",
+//     "ntpServers":               ["pool.ntp.org"],
+//     "dnsServers":               ["10.33.3.10"],
+//     "domainNames":              ["oslo.forum.ibm.com"],
+//     "clusterGateway":           "10.33.3.1",
+//     "clusterSubnetCidrLen":     "255.255.255.0",   // dotted-decimal mask (NOT bits)
+//     "enableSoftwareEncryption": true,
+//     "enableHardwareEncryption": false,
+//     "rotationalPolicy":         90,                // DEK rotation days
+//     "nodes":                    [{"id":…,"ip":"10.33.3.30","ipmiIp":""}],
+//     "clusterDomain":            "oslo.forum.ibm.com",
+//     "nodeIp":                   "10.33.3.30",      // also required as top-level
+//     "hostname":                 "defender-cluster.oslo.forum.ibm.com",
+//     "appsSubnet":               "192.168.0.0",
+//     "appsSubnetMask":           "255.255.0.0",
+//     "vips":                     [],
+//     "enableFipsMode":           true,
+//     "ipPreference":             1                  // 1 = IPv4
+//   }
+//
+// The v2 wrapper (POST /v2/clusters) routes ROBO requests to this same
+// endpoint internally, but translates the schema in a way that leaves the
+// node's connectedTo flag unresolved (always false), causing the
+// "Required Number of Nodes not present" error regardless of payload.
+// Calling the v1 endpoint directly bypasses this translation layer.
+// ────────────────────────────────────────────────────────────────────────────
+
+// RoboNodeParam is the node entry for the ROBO v1 create payload.
+type RoboNodeParam struct {
+	ID     int64  `json:"id"`
+	IP     string `json:"ip"`
+	IPMIIp string `json:"ipmiIp"`
+}
+
+// RoboCreateRequest is the flat payload for POST
+// /irisservices/api/v1/nexus/cluster/virtual_robo_create.
+// Field names and types confirmed from live UI capture on 7.4.x.
+type RoboCreateRequest struct {
+	ClusterName             string          `json:"clusterName"`
+	NTPServers              []string        `json:"ntpServers"`
+	DNSServers              []string        `json:"dnsServers"`
+	DomainNames             []string        `json:"domainNames"`
+	ClusterGateway          string          `json:"clusterGateway"`
+	ClusterSubnetCidrLen    string          `json:"clusterSubnetCidrLen"` // dotted-decimal mask
+	EnableSoftwareEncryption bool           `json:"enableSoftwareEncryption"`
+	EnableHardwareEncryption bool           `json:"enableHardwareEncryption"`
+	RotationalPolicy        int64           `json:"rotationalPolicy"`     // DEK rotation days
+	Nodes                   []RoboNodeParam `json:"nodes"`
+	ClusterDomain           string          `json:"clusterDomain"`
+	NodeIP                  string          `json:"nodeIp"`
+	Hostname                string          `json:"hostname"`
+	AppsSubnet              string          `json:"appsSubnet"`
+	AppsSubnetMask          string          `json:"appsSubnetMask"`
+	VIPs                    []string        `json:"vips"`
+	EnableFIPSMode          bool            `json:"enableFipsMode"`
+	IPPreference            int             `json:"ipPreference"` // 1 = IPv4
+}
+
+// RoboCreateResponse is what virtual_robo_create returns on success.
+// The endpoint returns HTTP 200 with an empty body or a minimal JSON object —
+// the cluster ID must be fetched via GET /v2/clusters after polling completes.
+type RoboCreateResponse struct {
+	Message string `json:"message,omitempty"`
+}
+
+// CreateRoboCluster calls POST /irisservices/api/v1/nexus/cluster/virtual_robo_create.
+// This is a blocking call — the server returns only after the cluster bringup
+// is initiated (typically within a few seconds). The actual formation takes
+// several minutes; poll GET /v2/clusters/status for completion.
+func CreateRoboCluster(host, token string, req RoboCreateRequest, insecureSkipVerify bool) error {
+	rc := newRestClientWithTimeout(host, 10*time.Minute, insecureSkipVerify)
+	var result RoboCreateResponse
+	// The v1 endpoint URL is not under /v2 — build manually.
+	url := fmt.Sprintf("https://%s/irisservices/api/v1/nexus/cluster/virtual_robo_create", host)
+	data, err := json.Marshal(req)
+	if err != nil {
+		return fmt.Errorf("marshal robo create request: %w", err)
+	}
+	httpReq, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(data))
+	if err != nil {
+		return fmt.Errorf("create robo http request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json")
+	if token != "" {
+		httpReq.Header.Set("Authorization", token)
+	}
+	resp, err := rc.httpClient.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("robo create POST: %w", err)
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return &APIError{StatusCode: resp.StatusCode, Body: string(respBody)}
+	}
+	if len(respBody) > 0 {
+		_ = json.Unmarshal(respBody, &result) // best-effort — empty body is fine
+	}
+	return nil
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Multi-node (Clustered Virtual Edition) cluster create — v2 API
+// ────────────────────────────────────────────────────────────────────────────
 
 // ClusterManualNetworkConfig maps to ClusterManualNetworkConfig.
 type ClusterManualNetworkConfig struct {
@@ -343,13 +466,13 @@ type ClusterCreateNetworkConfig struct {
 
 // EncryptionConfigurationParams maps to EncryptionConfigurationParams.
 type EncryptionConfigurationParams struct {
-	EnableSoftwareEncryption  bool  `json:"enableSoftwareEncryption,omitempty"`
-	RotationPeriodDays        int64 `json:"rotationPeriodDays,omitempty"`
+	EnableSoftwareEncryption bool  `json:"enableSoftwareEncryption,omitempty"`
+	RotationPeriodDays       int64 `json:"rotationPeriodDays,omitempty"`
 }
 
 // ClusterCreateVirtualParams maps to ClusterCreateVirtualParams.
 type ClusterCreateVirtualParams struct {
-	NodeConfigs            []NodeConfigParams             `json:"nodeConfigs,omitempty"`
+	NodeConfigs []NodeConfigParams `json:"nodeConfigs,omitempty"`
 	AppsSubnetIP           string                         `json:"appsSubnetIp,omitempty"`
 	AppsSubnetMask         string                         `json:"appsSubnetMask,omitempty"`
 	// MetadataFaultTolerance uses a pointer so that an explicit value of 0
@@ -392,8 +515,8 @@ type CreateClusterResponse struct {
 }
 
 // CreateCluster calls POST /v2/clusters with type=Virtual and returns the
-// deploy result. The cluster creation runs asynchronously in the background
-// after this call returns — poll GET /v2/clusters/status for completion.
+// deploy result. Used for multi-node (Clustered Virtual Edition) clusters.
+// For single-node ROBO clusters use CreateRoboCluster instead.
 func CreateCluster(host, token string, req CreateClusterRequest, insecureSkipVerify bool) (*CreateClusterResponse, error) {
 	// POST /v2/clusters blocks until the cluster is fully initialised — this can
 	// take several minutes on first bringup.  Use a 10-minute timeout instead of

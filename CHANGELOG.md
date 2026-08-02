@@ -7,6 +7,151 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ---
 
 
+## [2.4.0] — 2025-07-15
+
+### Added
+
+#### ROBO / Single-Node Virtual Edition cluster support
+
+Full end-to-end support for deploying and managing **ROBO (Remote Office/Branch Office)**
+single-node Virtual Edition clusters on VMware. Validated on firmware
+`7.4_release-20260326_e7bbc9e1` — `terraform plan = No changes` after adoption.
+
+**Provider — new `deployment_mode` schema field (`resource_cluster.go`)**
+
+- `deployment_mode = "robo"` routes cluster creation to the v1 API endpoint
+  `POST /irisservices/api/v1/nexus/cluster/virtual_robo_create` directly,
+  bypassing the v2 translation layer that leaves `connectedTo = false` for ROBO nodes.
+- `deployment_mode = "clustered"` (default) retains existing `POST /v2/clusters` behaviour.
+- `ForceNew: true` — switching modes requires a full cluster replacement.
+- `ValidateFunc` rejects values other than `"robo"` or `"clustered"` at plan time.
+
+**Provider — `buildRoboCreateRequest` (`resource_cluster.go`)**
+
+Assembles the flat v1 JSON payload confirmed by live UI DevTools capture on 7.4.x:
+`clusterName`, `ntpServers`, `dnsServers`, `domainNames`, `clusterGateway`,
+`clusterSubnetCidrLen` (dotted-decimal mask), `enableSoftwareEncryption`,
+`enableHardwareEncryption`, `rotationalPolicy`, `nodes`, `clusterDomain`, `nodeIp`,
+`hostname`, `appsSubnet`, `appsSubnetMask`, `vips`, `enableFipsMode`, `ipPreference`.
+
+Hostname synthesis: if `hostname` equals `node_ips[0]` or contains no `.`,
+an FQDN is built from `cluster_name + "." + domain_names[0]` (or `.local` fallback).
+
+**Provider — `CreateRoboCluster` (`client/rest.go`)**
+
+New exported client function that POSTs to the v1 endpoint with a 10-minute HTTP
+timeout, captures the response body on non-2xx status, and handles the empty-body
+success case (`virtual_robo_create` returns HTTP 200 with no JSON on success).
+
+New types: `RoboNodeParam`, `RoboCreateRequest`, `RoboCreateResponse`.
+
+**Provider — ROBO orphan protection (`resource_cluster.go`)**
+
+`d.SetId("pending")` is set immediately after `CreateRoboCluster` returns without
+error. This ensures the resource is persisted in Terraform state even if
+`waitForClusterActive` is interrupted during the 25–35 minute OVA boot window.
+The real cluster ID overwrites the sentinel once polling completes.
+
+**Provider — DNS response location fix (`resource_cluster.go`, `client/rest.go`)**
+
+`GET /v2/clusters` on a ROBO cluster returns DNS server IPs at the **top-level**
+`dnsServerIps` field; clustered VE returns them inside `networkConfig.dnsServerIps`.
+`resourceClusterRead` now prefers top-level and falls back to `networkConfig`, so
+both modes produce `terraform plan = No changes` without manual state surgery.
+
+`Cluster` struct updated with comments documenting both response locations.
+
+**Provider — polling timeouts increased to 40 minutes**
+
+All three `PollMax` constants (`initialTokenPollMax`, `freeNodePollMax`,
+`postCreatePollMax`) raised from 1200 s (20 min) to 2400 s (40 min).
+The ROBO OVA consistently takes 25–35 minutes on first boot to start the iris
+service; the clustered OVA is faster (~15 min) but uses the same larger timeout
+to avoid spurious failures.
+
+**Terraform — OVA selection logic (`vm_deploy/main.tf`)**
+
+New `ova_item_name` local selects the correct OVA per deployment mode:
+1. If `deployment_mode = "robo"` and `robo_content_library_item_name` is set → use ROBO OVA.
+2. Otherwise → fall back to `content_library_item_name` (clustered editions).
+
+This is critical: the ROBO OVA (`cohesity-esx-7.4_xx.ova`, IBM PA part M12KLEN)
+registers its node in the internal ROBO free-node cache at firstboot. The clustered
+OVA does not, causing `virtual_robo_create` to fail with
+`"Error Required Number of Nodes not present"`.
+
+**Terraform — disk layout covers ROBO (`vm_deploy/main.tf`)**
+
+`needs_extra_disks` local now covers both `"clustered"` and `"robo"` modes.
+ROBO single-node VMs receive the full metadata + data disk set (same SCSI
+controller layout as clustered). The obsolete `is_clustered` local removed.
+
+**Terraform — new variables**
+
+| Variable | Module | Description |
+|---|---|---|
+| `robo_content_library_item_name` | `vm_deploy` | Content Library item for the ROBO OVA (M12KLEN) |
+| `dataprotect_allow_unverified_ssl` | `cluster_init` | Pass-through to provider `allow_unverified_ssl` |
+| `metadata_fault_tolerance` | `vm_deploy` | Pass-through stub (suppresses undeclared-variable warning) |
+| `deployment_mode` | `cluster_init` | Deployment mode with `validation` block; default `"clustered"` |
+
+`allow_unverified_ssl` in `cluster_init/main.tf` is now wired from
+`var.dataprotect_allow_unverified_ssl` instead of being hardcoded.
+
+**Terraform — `cluster_init/outputs.tf` first-login guide**
+
+`next_steps` output expanded to a 9-step first-login guide covering:
+EULA acceptance → Manage on Cluster → Skip licensing → mandatory password
+change → `export TF_VAR_admin_password` → `terraform apply` adoption →
+idempotency verify.
+
+**Reference files**
+
+- `defender_dp_vmware_cluster/robo.example.tfvars` — full ROBO reference config
+  with official sizing from `SetupGuideVirtualEditionVMware.pdf`, OVA part numbers,
+  disk constraints, and all required cluster parameters.
+- `docs/robo-single-node-cluster-plan.md` — complete root-cause analysis,
+  confirmed v1 API payload, OVA part number table, gotchas, and validated
+  end-to-end deployment workflow.
+
+#### `validate_vcenter_environment.sh` — disk and subnet checks apply to all modes
+
+Removed the `if [[ "$DEPLOYMENT_MODE" == "clustered" ]]` guards around disk space,
+metadata/data disk minimum size checks, and `apps_subnet` validation. Both
+`"clustered"` and `"robo"` modes now run the full set of checks — ROBO also
+attaches metadata and data disks and requires `apps_subnet`.
+
+### Fixed
+
+#### Provider — ROBO orphan-state risk eliminated
+`d.SetId("pending")` is set before `waitForClusterActive` in the ROBO create path
+so that a connectivity failure during the 40-minute polling window does not leave
+the real cluster orphaned from Terraform state.
+
+#### Provider — `deployment_mode` validated at plan time
+`ValidateFunc: validation.StringInSlice(...)` added to the schema field. Previously
+an invalid value silently fell through to the clustered branch at runtime.
+
+#### Provider — `NodeConfigParams.IPMIIp` removed
+`IPMIIp` was added to `NodeConfigParams` (used for `/v2/clusters` nodeConfigs)
+but is not in the v2 spec — strict JSON deserialisers could reject it. The field
+belongs only in `RoboNodeParam` where the v1 endpoint explicitly requires it.
+
+#### Security — `dataprotect_allow_unverified_ssl` default restored to `false`
+The variable default had been flipped to `true` as a ROBO convenience. This
+reintroduced the MITM vulnerability fixed in v2.1.0 (Finding 1). Default is
+reverted to `false`; ROBO and lab operators set `true` explicitly in their
+`robo.example.tfvars` or `terraform.tfvars`.
+
+#### Hygiene — dead `is_clustered` local removed from `vm_deploy/main.tf`
+The local was superseded by `needs_extra_disks` but never deleted.
+
+#### Hygiene — stale `deployment_mode` description corrected in `vm_deploy/variables.tf`
+Description previously read `"robo" — No extra disks` which contradicted the
+implementation (ROBO attaches the same disk set as clustered).
+
+---
+
 ## [2.3.0] — 2025-07-19
 
 ### Added

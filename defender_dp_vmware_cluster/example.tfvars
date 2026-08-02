@@ -9,6 +9,10 @@
 # Terraform reads only the variables declared in each module. Any key in this
 # file that is not declared in the active module is silently ignored — so a
 # single file covers both modules without duplication.
+#
+# For ROBO (single-node) clusters, see robo.example.tfvars which documents
+# the differences:  deployment_mode="robo", num_nodes=1,
+#                   metadata_fault_tolerance=0, reduced CPU/memory.
 ###############################################################################
 
 ###############################################################################

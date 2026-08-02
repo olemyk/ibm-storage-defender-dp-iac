@@ -187,6 +187,16 @@ variable "vsphere_password" {
   default     = ""
 }
 
+variable "dataprotect_allow_unverified_ssl" {
+  description = <<EOT
+Allow unverified TLS certificates when connecting to the Cohesity cluster REST API.
+Set to true for lab environments and ROBO clusters that use self-signed certificates.
+Set to false (default) for production clusters with CA-signed certificates.
+EOT
+  type    = bool
+  default = false
+}
+
 variable "vsphere_allow_unverified_ssl" {
   description = "(vm_deploy only) Allow unverified TLS certificates for vCenter."
   type        = bool
@@ -236,15 +246,31 @@ variable "content_library_name" {
 }
 
 variable "content_library_item_name" {
-  description = "(vm_deploy only) Content Library OVA item name."
+  description = "(vm_deploy only) Content Library OVA item name for clustered mode."
+  type        = string
+  default     = ""
+}
+
+variable "robo_content_library_item_name" {
+  description = "(vm_deploy only) Content Library OVA item name for ROBO single-node mode."
   type        = string
   default     = ""
 }
 
 variable "deployment_mode" {
-  description = "(vm_deploy only) Deployment mode: clustered or robo."
-  type        = string
-  default     = ""
+  description = <<EOT
+Deployment mode for the Cohesity cluster.
+  "robo"      — single-node Virtual Edition; calls v1 virtual_robo_create.
+  "clustered" — multi-node Virtual Edition;  calls POST /v2/clusters.
+Must match the deployment_mode used in vm_deploy.
+EOT
+  type    = string
+  default = "clustered"
+
+  validation {
+    condition     = contains(["robo", "clustered"], var.deployment_mode)
+    error_message = "deployment_mode must be \"robo\" or \"clustered\"."
+  }
 }
 
 variable "resource_name_prefix" {

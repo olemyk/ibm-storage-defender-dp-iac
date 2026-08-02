@@ -44,22 +44,48 @@ output "next_steps" {
        https://${var.node_ips[0]}
 
      ⚠  Microsoft Edge is known to have issues with the Cohesity login page.
+     ⚠  Use Chrome or Firefox — they handle the self-signed cert warning correctly.
 
-  2. Log in and change the admin password when prompted:
+  2. Log in with the factory-default credentials:
 
        Username : admin
-       Password : admin  (factory default — Cohesity forces a change on first login)
+       Password : admin
 
-  3. Export the new password so Terraform can authenticate:
+  3. Accept the Cohesity Terms and Conditions (EULA):
+
+       Click "Agree" on the licence agreement page.
+
+  4. Choose management mode:
+
+       Select "Manage on Cluster"  (not Helios SaaS).
+       Click "Connect to Cluster".
+
+  5. Choose licensing mode:
+
+       Select "Skip licensing at this time"  (or choose your preferred mode).
+       Click "Continue".
+
+  6. Change the admin password when prompted:
+
+       Enter current password : admin
+       Enter new password     : <your-new-password>
+       Click "Confirm".
+
+       Cohesity enforces a mandatory password change on first login.
+
+  7. Export the new password so Terraform can authenticate:
 
        export TF_VAR_admin_password="<your-new-password>"
 
-  4. Refresh Terraform state to pick up the live cluster configuration:
+  8. Re-run terraform apply to adopt the cluster into Terraform state:
 
        cd cluster_init
-       terraform refresh -var-file=../terraform.tfvars
+       terraform apply -var-file=../terraform.tfvars
 
-  5. Verify state is consistent — should show no changes:
+     The provider's idempotency guard detects the existing cluster and
+     adopts it instantly (typically <2 seconds) — no cluster is re-created.
+
+  9. Verify state is consistent — should show no changes:
 
        terraform plan -var-file=../terraform.tfvars
 
