@@ -156,3 +156,88 @@ apps_subnet_mask = "255.255.0.0"
 
 # Optional VIPs — set at cluster creation time.
 # cluster_vips = ["192.168.10.35"]
+
+###############################################################################
+# VIPs and Inbound DNS  (cluster_init only)
+#
+# Maps to Settings → Networking → VIPs in the Cohesity UI.
+# Managed post-cluster via PUT /irisservices/api/v1/public/vlans/0.
+#
+# Fields:
+#   ips    — VIP address(es) for this interface group.
+#            Leave empty ([]) to skip VIP assignment.
+#   subnet — Subnet in CIDR notation.
+#   fqdn   — Cluster FQDN. Must be a fully qualified domain name (not an IP)
+#            and must be resolvable in your DNS server.
+#   gateway — Subnet gateway.
+#
+# dns_delegation_zones — Inbound DNS (optional).
+#   Tells the cluster which DNS zones it is authoritative for.
+#   Maps to the "Inbound DNS" section in Settings → Networking → VIPs.
+#   Add as many zones as needed (the list replaces the full set on every apply).
+#
+#   Fields per zone:
+#     name                   — Zone Name in the UI.
+#                              The DNS zone this cluster serves (e.g. "backup.example.local").
+#     dns_zone_vips          — DNS Server VIPs in the UI.
+#                              The cluster VIP that answers DNS queries for this zone.
+#                              Must be a VIP already assigned to this interface group.
+#     dns_zone_resolved_vips — Resolved VIPs in the UI.
+#                              The VIP(s) returned in DNS answers. Usually the same as dns_zone_vips.
+###############################################################################
+
+# intf_group1 — primary NIC (bond0).
+intf_group1_vips = {
+  ips     = ["192.168.10.35"]
+  subnet  = "192.168.10.0/24"
+  fqdn    = "defender-cluster.example.local"
+  gateway = "192.168.10.1"
+
+  # No Inbound DNS zones — the primary interface typically handles cluster management only.
+  dns_delegation_zones = []
+
+  # Example with one zone:
+  # dns_delegation_zones = [
+  #   {
+  #     name                   = "backup.example.local"  # Zone Name
+  #     dns_zone_vips          = ["192.168.10.35"]       # DNS Server VIPs
+  #     dns_zone_resolved_vips = ["192.168.10.35"]       # Resolved VIPs
+  #   }
+  # ]
+
+  # Example with multiple zones:
+  # dns_delegation_zones = [
+  #   {
+  #     name                   = "backup.example.local"
+  #     dns_zone_vips          = ["192.168.10.35"]
+  #     dns_zone_resolved_vips = ["192.168.10.35"]
+  #   },
+  #   {
+  #     name                   = "archive.example.local"
+  #     dns_zone_vips          = ["192.168.10.35"]
+  #     dns_zone_resolved_vips = ["192.168.10.35"]
+  #   }
+  # ]
+}
+
+# intf_group2 — secondary NIC (bond1).
+# Only active when enable_secondary_network = true.
+# Set ips = [] to skip VIP assignment on the secondary interface.
+intf_group2_vips = {
+  ips     = []     # e.g. ["10.0.10.35"]
+  subnet  = "10.0.10.0/24"
+  fqdn    = "defender-cluster-backend.example.local"
+  gateway = "10.0.10.1"
+
+  # Inbound DNS — backup clients that use the secondary network resolve zone queries here.
+  dns_delegation_zones = []
+
+  # Example:
+  # dns_delegation_zones = [
+  #   {
+  #     name                   = "backup.example.local"  # Zone Name
+  #     dns_zone_vips          = ["10.0.10.35"]          # DNS Server VIPs
+  #     dns_zone_resolved_vips = ["10.0.10.35"]          # Resolved VIPs
+  #   }
+  # ]
+}

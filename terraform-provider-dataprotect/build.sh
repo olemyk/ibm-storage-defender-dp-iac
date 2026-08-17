@@ -9,16 +9,21 @@
 set -euo pipefail
 
 BINARY="terraform-provider-dataprotect"
-VERSION="1.0.0"
+VERSION="2.5.0"
 DIST="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/dist"
 mkdir -p "${DIST}"
+
+# Build-time version is injected via ldflags into the provider binary so that
+# the version is queryable and install-provider.sh version detection works.
+# The variable path must match the declaration in main.go: main.providerVersion.
+LDFLAGS="-X main.providerVersion=${VERSION}"
 
 build_one() {
   local os="$1"
   local arch="$2"
   local out="${DIST}/${BINARY}_${os}_${arch}"
   echo "Building ${os}/${arch} → ${out}"
-  GOOS="${os}" GOARCH="${arch}" go build -o "${out}" .
+  GOOS="${os}" GOARCH="${arch}" go build -ldflags "${LDFLAGS}" -o "${out}" .
   echo "  ✓ $(du -sh "${out}" | cut -f1)"
 }
 

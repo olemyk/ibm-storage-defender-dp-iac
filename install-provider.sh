@@ -83,11 +83,18 @@ BINARY_LOCAL="${DIST_DIR}/${BINARY_NAME}_${PLATFORM}"
 
 if [[ "${BUILD}" == "true" ]]; then
   echo "Building provider for ${PLATFORM}..."
+  # Read VERSION from build.sh so the installed binary always carries the correct
+  # version string. Falls back to "dev" if build.sh is missing or has no VERSION.
+  # Use parameter expansion to strip the surrounding quotes from: VERSION="2.4.0"
+  _raw=$(grep -m1 '^VERSION=' "${PROVIDER_DIR}/build.sh" 2>/dev/null | cut -d= -f2)
+  PROVIDER_BUILD_VERSION="${_raw//\"/}"
+  PROVIDER_BUILD_VERSION="${PROVIDER_BUILD_VERSION:-dev}"
   (cd "${PROVIDER_DIR}" && \
     GOOS="${OS}" GOARCH="${ARCH}" go build \
+      -ldflags "-X main.providerVersion=${PROVIDER_BUILD_VERSION}" \
       -o "${BINARY_LOCAL}" \
       .)
-  echo "Build complete: ${BINARY_LOCAL}"
+  echo "Build complete: ${BINARY_LOCAL} (version ${PROVIDER_BUILD_VERSION})"
   LOCAL=true   # after a local build, install from dist/
 fi
 
@@ -154,8 +161,15 @@ if [[ "${LOCAL}" == "true" ]]; then
     exit 1
   fi
   BINARY="${BINARY_LOCAL}"
-  _detected="$(_detect_local_version)"
-  PROVIDER_VERSION="${_detected:-1.0.0}"
+  # If --build was used, PROVIDER_BUILD_VERSION is already set to the correct
+  # version. Otherwise fall back to reading it from build.sh directly.
+  if [[ -n "${PROVIDER_BUILD_VERSION:-}" ]]; then
+    PROVIDER_VERSION="${PROVIDER_BUILD_VERSION}"
+  else
+    _raw=$(grep -m1 '^VERSION=' "${PROVIDER_DIR}/build.sh" 2>/dev/null | cut -d= -f2)
+    _ver="${_raw//\"/}"
+    PROVIDER_VERSION="${_ver:-2.5.0}"
+  fi
 else
   BINARY="${BINARY_LOCAL}"
   PROVIDER_VERSION="$(_strip_v "${RELEASE_TAG}")"
@@ -178,7 +192,10 @@ STALE_BINARY="${BINARY_NAME}_v${PROVIDER_VERSION}"
 find "${SCRIPT_DIR}" -type f \
   -path "*/.terraform/providers/registry.terraform.io/${PROVIDER_NAMESPACE}/${PROVIDER_NAME}/${PROVIDER_VERSION}/${PLATFORM}/${STALE_BINARY}" \
   -delete 2>/dev/null || true
-find "${SCRIPT_DIR}/defender_dp_vmware_cluster/cluster_init" -name ".terraform.lock.hcl" -delete 2>/dev/null || true
+# Delete ALL lock files under the workspace so terraform init recomputes
+# checksums from the freshly installed local binary. This is required whenever
+# the binary is rebuilt locally — the h1: hash changes with every build.
+find "${SCRIPT_DIR}" -name ".terraform.lock.hcl" -delete 2>/dev/null || true
 
 echo ""
 echo "✓ Provider installed: version ${PROVIDER_VERSION}"

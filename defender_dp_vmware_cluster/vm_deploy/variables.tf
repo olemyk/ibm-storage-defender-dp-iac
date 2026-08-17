@@ -441,3 +441,35 @@ variable "metadata_fault_tolerance" {
   type        = number
   default     = -1
 }
+
+variable "intf_group1_vips" {
+  description = "(cluster_init only) VIP config for intf_group1. Pass-through to suppress undeclared-variable warning."
+  type = object({
+    ips     = list(string)
+    subnet  = string
+    fqdn    = string
+    gateway = string
+    dns_delegation_zones = optional(list(object({
+      name                   = string
+      dns_zone_vips          = optional(list(string), [])
+      dns_zone_resolved_vips = optional(list(string), [])
+    })), [])
+  })
+  default = { ips = [], subnet = "", fqdn = "", gateway = "", dns_delegation_zones = [] }
+}
+
+variable "intf_group2_vips" {
+  description = "(cluster_init only) VIP config for intf_group2. Pass-through to suppress undeclared-variable warning."
+  type = object({
+    ips     = list(string)
+    subnet  = string
+    fqdn    = string
+    gateway = string
+    dns_delegation_zones = optional(list(object({
+      name                   = string
+      dns_zone_vips          = optional(list(string), [])
+      dns_zone_resolved_vips = optional(list(string), [])
+    })), [])
+  })
+  default = { ips = [], subnet = "", fqdn = "", gateway = "", dns_delegation_zones = [] }
+}

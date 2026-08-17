@@ -235,16 +235,38 @@ resource "vsphere_virtual_machine" "node" {
   wait_for_guest_net_timeout = 0
   scsi_controller_count      = local.needs_extra_disks ? 3 : 1
 
+  # Primary NIC — bond0 / ens256 → dport-vlan3 (frontend).
+  #
+  # When template_uuid points to a Content Library item the vsphere provider
+  # uses the vCenter REST deploy path (DeployLibraryItem via createVCenterDeploy),
+  # NOT the govmomi/SOAP clone path. Network mapping is built by MapNetworkDevices()
+  # which reads the ovf_mapping attribute from each network_interface block:
+  #   NetworkMappings{Key: ovf_mapping, Value: network_id}
+  #
+  # If ovf_mapping is absent or empty on any block, that entry gets Key:"" —
+  # with two blocks both entries have Key:"" → HTTP 400 "Element already present
+  # in the map". The fix is to set ovf_mapping to the OVA NetworkSection name
+  # on each block, giving each entry a unique key.
+  #
+  # NOTE: ovf_network_map in the clone{} block is irrelevant for this code path —
+  # it is only read by the ovf_deploy resource (line 2241 of
+  # resource_vsphere_virtual_machine.go). Do not attempt to fix this via
+  # ovf_network_map.
   network_interface {
     network_id   = data.vsphere_network.frontend.id
     adapter_type = "vmxnet3"
+    ovf_mapping  = "DataNetwork"
   }
 
+  # Secondary NIC — bond1 / ens161 → dport-vlan7 (secondary).
+  # ovf_mapping = "SecondaryNetwork" matches the OVA NetworkSection name and
+  # gives this entry a unique Key in NetworkMappings.
   dynamic "network_interface" {
     for_each = var.enable_secondary_network ? [1] : []
     content {
       network_id   = data.vsphere_network.secondary[0].id
       adapter_type = "vmxnet3"
+      ovf_mapping  = "SecondaryNetwork"
     }
   }
 
@@ -265,12 +287,9 @@ resource "vsphere_virtual_machine" "node" {
   clone {
     template_uuid = data.vsphere_content_library_item.ova_item.id
 
-    ovf_network_map = var.enable_secondary_network ? {
-      DataNetwork      = data.vsphere_network.frontend.id
-      SecondaryNetwork = data.vsphere_network.secondary[0].id
-      } : {
-      DataNetwork = data.vsphere_network.frontend.id
-    }
+    # ovf_network_map is not consulted on the Content Library deploy path.
+    # Network mapping is driven entirely by ovf_mapping on each network_interface block.
+    ovf_network_map = {}
   }
 
   vapp {
@@ -300,6 +319,12 @@ resource "vsphere_virtual_machine" "node" {
       # Ignore post-deploy so that adding a new node never reconfigures — and
       # power-cycles — existing nodes.
       extra_config,
+      # The clone block (including ovf_network_map) is only relevant at deploy time.
+      # Ignore post-deploy to prevent spurious drift on subsequent plan runs.
+      clone,
+      # network_interface order and configuration may drift after the OVA firstboot
+      # reconfigures the interfaces. Ignore to prevent unnecessary VM reconfiguration.
+      network_interface,
     ]
   }
 }

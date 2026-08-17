@@ -77,9 +77,33 @@ terraform-provider-cohesity/
 74-Data-Protect-User-Guide.pdf
 docs/code-review.md
 docs/code-review-2025-07-14.md
+docs/code-review-2025-07-15.md
 .bob/
-docs/custom-provider-implementation-plan.md
-docs/custom-provider-implementation-plan.md
+
+# Planning / design docs — local only, not for review
 docs/custom-provider-implementation-plan.md
 docs/terraform-ci-improvements-plan.md
-docs/custom-provider-implementation-plan.md
+docs/robo-single-node-cluster-plan.md
+docs/vsphere-dual-nic-workaround-plan.md
+
+# Official IBM documentation — large PDFs, distributed separately
+docs/offical_docs/SetupGuideVEVMwareClustered.pdf
+docs/offical_docs/SetupGuideVirtualEditionVMware.pdf
+docs/offical_docs/WorksheetVirtualEditionVMware.pdf
+docs/offical_docs/WorksheetClusteredVirtualEditionVMware.pdf
+
+# Backup / scratch files
+defender_dp_vmware_cluster/terraform.tfvars.bak
+defender_dp_vmware_cluster/vm_deploy/main.tf.backup-before-govc-automation
+
+# Local UI automation / screenshot artifacts
+cluster-creation-status.txt
+dataprotect-login.png
+dataprotect-snapshot.txt
+docs/interface-groups-provider-plan.md
+docs/dataprotect-ve-provider-plan.md
+docs/bob-task-*.json
+docs/*-plan.md
+
+# Local provider dev binary (built by go build, not for distribution)
+terraform-provider-dataprotect/terraform-provider-dataprotect

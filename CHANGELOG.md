@@ -7,6 +7,189 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ---
 
 
+## [2.5.0] — 2025-08-17
+
+### Added
+
+#### Provider — `dataprotect_node_networking` resource (`resource_node_networking.go`)
+
+New Terraform resource that manages Cohesity cluster **interface groups** via the v2 REST
+API. Enables full programmatic control over post-cluster network configuration including
+bonding mode, VIPs, and Inbound DNS delegation zones.
+
+**Resource model:** one `dataprotect_node_networking` = one interface group spanning all
+cluster nodes. Matches the actual API shape: `InterfaceGroupParams.nodeInterfaceParams[]`.
+
+- `intf_group1` (primary — `bond0` / `ens256`): auto-created by the cluster on formation;
+  resource adopts it via `PUT` rather than `POST` to avoid "already belongs to interface
+  group" 500 errors.
+- `intf_group2` (secondary — `bond1` / `ens161`): created with `POST` when
+  `enable_secondary_network = true`; requires a secondary NIC provisioned in `vm_deploy`.
+- **Cluster VIPs** — optional `cluster_vips` block per group; manages native VLAN 0
+  via `PUT /irisservices/api/v1/public/vlans/0`. Supports `fqdn`, IP list, subnet CIDR,
+  gateway, and Inbound DNS delegation zones.
+- **Inbound DNS delegation zones** — `dns_delegation_zones` block inside `cluster_vips`;
+  zone name and VIP list per zone. Uses `TypeSet` with FNV hash for stable ordering.
+- MAC address validation via `GET /v2/network-interfaces?nodeId=`.
+- Node ID resolution from IP addresses via `GET /v2/clusters/nodes`.
+- `depends_on dataprotect_cluster` enforced — interface group endpoints return HTTP 403
+  on free (pre-cluster) nodes.
+
+**New REST client functions added to `client/rest.go`:**
+`GetNetworkInterfaces`, `GetInterfaceGroups`, `CreateInterfaceGroup`,
+`UpdateInterfaceGroup`, `DeleteInterfaceGroup`, `GetClusterVlan`, `UpsertClusterVlan`,
+`ClearClusterVlanIPs`, `CreateBond`.
+
+**New types added to `client/rest.go`:**
+`NetworkInterfaceInfo`, `NodeInterfacesResponse`, `ClusterInterfacesResponse`,
+`NodeInterfaceParams`, `BondInterfaceNetworkParams`, `InterfaceGroupNetworkParams`,
+`InterfaceGroupParams`, `InterfaceGroup`, `InterfaceGroupsResponse`,
+`ClusterVlanParams`, `DnsDelegationZone`.
+
+Registered in `provider.go` alongside `dataprotect_cluster`.
+
+---
+
+#### `cluster_init/node_networking.tf` — interface group configuration
+
+New Terraform configuration file in the `cluster_init` module:
+
+- `dataprotect_node_networking.intf_group1` — manages the primary bond (`bond0`). Adopted
+  via PUT on first apply; subsequent applies are idempotent (`terraform plan = No changes`).
+- `dataprotect_node_networking.intf_group2` — manages the secondary bond (`bond1`). Only
+  created when `enable_secondary_network = true`; uses `count` to conditionally include it.
+- Both resources support optional `cluster_vips` and `dns_delegation_zones` dynamic blocks.
+- New pass-through `cluster_init` variables: `cluster_vips`, `intf_group1_vips`,
+  `intf_group2_vips`, `enable_secondary_network`.
+
+---
+
+#### `vm_deploy/scripts/deploy_vm_govc.sh` — govc-based OVA deployment
+
+New script for deploying a single Cohesity node OVA via `govc library.deploy`:
+
+- **Idempotent** — checks whether the VM already exists by name before deploying; exits
+  cleanly if the VM is already present (safe to re-run on partial failures).
+- Generates an OVF import spec JSON with `PropertyMapping` entries for `dataIp`,
+  `dataNetmask`, `dataGateway`, and secondary IPs when `enable_secondary_network = true`.
+- Handles `NetworkMapping` for both the primary port group and the secondary port group.
+- Supports placement options: VM folder, resource pool, datastore.
+- Retrieves the VM UUID after deploy with retry logic (newly provisioned VMs may not be
+  immediately visible in the vCenter inventory).
+- Invoked by a `null_resource` local-exec provisioner in `vm_deploy/main.tf`.
+
+---
+
+#### `vm_deploy/scripts/get_vm_uuid.sh` — VM UUID lookup via govc
+
+New external data source script:
+
+- Reads JSON from stdin: `vm_name`, `datacenter`, `vcenter_server`, `vcenter_user`,
+  `vcenter_password`, `insecure`.
+- Sets govc environment variables and queries `govc vm.info -json`.
+- Handles both old (uppercase: `VirtualMachines`, `Config`) and new (lowercase:
+  `virtualMachines`, `config`) govc JSON output schemas for cross-version compatibility.
+- Returns `{ "uuid": "...", "vm_path": "..." }` on stdout for Terraform `external` data
+  source consumption.
+- Invoked in `vm_deploy/main.tf` to supply the VM UUID to dependent resources.
+
+---
+
+#### `docs/node_networking.md` — dual-NIC deployment reference guide
+
+New documentation covering the complete dual-NIC workflow:
+
+- Phase 1 (`vm_deploy`) and Phase 2 (`cluster_init`) networking architecture with ASCII
+  diagram.
+- Confirmed API constraints: `DELETE` forbidden on native VLANs (VID-0); DNS zones and IPs
+  must be cleared atomically; `fqdn` shared across all VIPs in a group (API limitation);
+  `dns_delegation_zones` order non-deterministic (TypeSet with name hash).
+- MAC address behaviour on fresh VM re-deploy (`expected_mac` intentionally omitted).
+- Interface group 403 behaviour on free nodes before cluster formation.
+- Full list of API endpoints used and their semantics.
+
+---
+
+### Changed
+
+#### `vm_deploy/main.tf` — extended for govc-based deploy and dual-NIC support
+
+- `deploy_vm_govc.sh` invoked via `null_resource` local-exec provisioner for OVA
+  deployment; replaces the native vsphere provider `clone`-from-content-library path for
+  property injection.
+- `get_vm_uuid.sh` wired up as an `external` data source to retrieve VM UUID after deploy.
+- `ova_item_name` local: ROBO mode falls back to the clustered OVA item name when no
+  dedicated ROBO OVA item is supplied.
+- Secondary NIC (`ovf_mapping = "SecondaryNetwork"`) attached conditionally via
+  `dynamic "network_interface"` block when `enable_secondary_network = true`.
+- Disk layout extended: Controller 1 (units 16+) for metadata disks, Controller 2
+  (units 32+) for data disks.
+- Lifecycle `ignore_changes` hardened to cover `network_interface` for add-node idempotency.
+
+---
+
+#### `vm_deploy/variables.tf` — new variables for secondary network and disk sizing
+
+New variables added:
+
+- `enable_secondary_network` (bool, default `false`) — gates secondary NIC and bond
+  creation.
+- `secondary_network` — vSphere port group for secondary NIC.
+- `secondary_node_ips` — list of IPs for secondary interfaces, one per node.
+- `secondary_subnet_mask`, `secondary_gateway` — secondary interface network config.
+- `boot_disk_size_gb` (min 100 GiB, default 250 GiB).
+- `metadata_disk_count` (1–4, default 1), `metadata_disk_size_gb` (150–1024 GiB,
+  default 256 GiB).
+- `data_disk_count` (1–8, default 1), `data_disk_size_gb` (150–8192 GiB, default 512 GiB).
+
+---
+
+#### `cluster_init/variables.tf` — new VIP and networking pass-through variables
+
+- `cluster_vips` — optional list of cluster-level VIP IPs for the primary interface group.
+- `intf_group1_vips` — VIP configuration block for `intf_group1` (fqdn, ips, subnet,
+  gateway, dns_delegation_zones).
+- `intf_group2_vips` — VIP configuration block for `intf_group2`.
+- `enable_secondary_network` — controls whether `intf_group2` is created.
+
+---
+
+#### `deploy.sh` — hardening and correctness fixes
+
+- `tfvars_get_node_ips` re-implemented using a whole-file DOTALL regex (Python 3) to
+  correctly handle both single-line and multi-line `node_ips = [...]` forms. The previous
+  line-by-line approach failed to exit the loop on single-line blocks where the opening
+  and closing bracket were on the same line.
+- `tfvars_add_node` and `tfvars_remove_node` updated to use the same DOTALL whole-file
+  pattern, fixing add/remove failures on single-line `node_ips` declarations.
+- `run_cluster` changed from `terraform init -upgrade` to `terraform init` to prevent
+  re-downloading the locally installed `dataprotect` provider binary and overwriting it
+  with a release that may be missing newly added resources.
+- `wait_for_node_reachable` polls `GET /v2/clusters/nodes/free` (HTTPS) every 30 s; used
+  for both the full-deploy boot wait and the `add-node` new-node readiness check.
+- `remove-node` error path now prints manual cancellation instructions for stuck removals,
+  including exact `curl` commands to cancel via the REST API.
+- `force-destroy-vms` now removes `dataprotect_node_networking` state entries (if present)
+  before running `vm_deploy destroy`.
+
+---
+
+#### `docs/ARCHITECTURE.md` — updated to reflect 2.5.0 changes
+
+- Mermaid deployment flowchart updated to show the govc-based OVA deploy path.
+- Dual-NIC Phase 1 / Phase 2 sections added.
+- `deploy.sh` modes table updated with all current modes.
+- `ARCHITECTURE.md` at repository root removed; canonical copy is `docs/ARCHITECTURE.md`.
+
+---
+
+#### `example.tfvars` — updated with secondary network and VIP examples
+
+- Added commented-out secondary network example block.
+- Added `intf_group1_vips` example with FQDN, IPs, subnet, and gateway.
+- Disk sizing defaults documented inline.
+
+
 ## [2.4.0] — 2025-07-15
 
 ### Added
@@ -658,4 +841,13 @@ Initial public release of the IBM Storage Defender Data Protect VMware IaC proje
 
 ---
 
+[2.5.0]: https://github.com/IBM/ibm-storage-defender-vm-iac/releases/tag/v2.5.0
+[2.4.0]: https://github.com/IBM/ibm-storage-defender-vm-iac/releases/tag/v2.4.0
+[2.3.0]: https://github.com/IBM/ibm-storage-defender-vm-iac/releases/tag/v2.3.0
+[2.2.3]: https://github.com/IBM/ibm-storage-defender-vm-iac/releases/tag/v2.2.3
+[2.2.2]: https://github.com/IBM/ibm-storage-defender-vm-iac/releases/tag/v2.2.2
+[2.2.1]: https://github.com/IBM/ibm-storage-defender-vm-iac/releases/tag/v2.2.1
+[2.2.0]: https://github.com/IBM/ibm-storage-defender-vm-iac/releases/tag/v2.2.0
+[2.1.0]: https://github.com/IBM/ibm-storage-defender-vm-iac/releases/tag/v2.1.0
+[2.0.0]: https://github.com/IBM/ibm-storage-defender-vm-iac/releases/tag/v2.0.0
 [1.0.0]: https://github.com/IBM/ibm-storage-defender-vm-iac/releases/tag/v1.0.0

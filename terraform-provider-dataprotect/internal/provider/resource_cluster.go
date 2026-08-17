@@ -814,6 +814,18 @@ func resourceClusterRead(d *schema.ResourceData, meta interface{}) error {
 	}
 	// node_ips is the user-declared desired list — not set here.
 
+	// Sync vips from the live cluster networkConfig so that terraform plan
+	// detects out-of-band changes and does not silently mask drift.
+	if cluster.NetworkConfig != nil && len(cluster.NetworkConfig.VipList) > 0 {
+		vipIface := make([]interface{}, len(cluster.NetworkConfig.VipList))
+		for i, v := range cluster.NetworkConfig.VipList {
+			vipIface[i] = v
+		}
+		if err := d.Set("vips", vipIface); err != nil {
+			return fmt.Errorf("setting vips: %w", err)
+		}
+	}
+
 	return nil
 }
 

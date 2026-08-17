@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -629,6 +631,434 @@ func RunNodeRemovalPreCheck(host, token string, nodeID int64, insecureSkipVerify
 }
 
 // ────────────────────────────────────────────────────────────────────────────
+// Pre-cluster networking — interface discovery
+// ────────────────────────────────────────────────────────────────────────────
+
+// NetworkInterfaceInfo is a minimal representation of a network interface as
+// returned by GET /v2/network-interfaces → ClusterInterfaces → NodeInterfaces.
+// NodeID is populated by GetNetworkInterfaces from the outer node wrapper so
+// callers can do per-node MAC lookups without a separate node-ID parameter.
+type NetworkInterfaceInfo struct {
+	Name       string `json:"name"`
+	MACAddress string `json:"macAddress"`
+	Type       string `json:"type"` // Physical, Bond, Bridge, Group, Vlan, …
+	IsUp       bool   `json:"isUp"`
+	// NodeID is not a JSON field — populated by GetNetworkInterfaces from the
+	// containing NodeInterfacesResponse.ID.
+	NodeID int64 `json:"-"`
+}
+
+// NodeInterfacesResponse mirrors the NodeInterfaces definition in the API spec.
+type NodeInterfacesResponse struct {
+	ID         int64                  `json:"id,omitempty"`
+	IP         string                 `json:"ip,omitempty"`
+	Interfaces []NetworkInterfaceInfo `json:"interfaces,omitempty"`
+}
+
+// ClusterInterfacesResponse mirrors ClusterInterfaces from the API spec.
+// When called against a free node the nodes array contains exactly one entry.
+// When called against a formed cluster it contains all nodes.
+type ClusterInterfacesResponse struct {
+	Nodes []NodeInterfacesResponse `json:"nodes,omitempty"`
+}
+
+// GetNetworkInterfaces calls GET /v2/network-interfaces.
+//
+// When nodeID > 0, the ?nodeId= filter is added and only that node's interfaces
+// are returned. When nodeID == 0, no filter is applied and all cluster nodes'
+// interfaces are returned (used for cluster-wide MAC validation).
+//
+// Each returned NetworkInterfaceInfo has its NodeID field populated from the
+// enclosing node record so callers can distinguish interfaces across nodes.
+func GetNetworkInterfaces(host string, nodeID int64, token string, insecureSkipVerify bool) ([]NetworkInterfaceInfo, error) {
+	rc := newRestClient(host, insecureSkipVerify)
+	path := "/network-interfaces"
+	if nodeID > 0 {
+		path = fmt.Sprintf("/network-interfaces?nodeId=%d", nodeID)
+	}
+	var resp ClusterInterfacesResponse
+	if err := rc.doJSON(http.MethodGet, path, &token, nil, &resp); err != nil {
+		return nil, fmt.Errorf("GET /v2/network-interfaces: %w", err)
+	}
+	// Flatten all nodes into a single slice, stamping NodeID onto each interface.
+	var all []NetworkInterfaceInfo
+	for _, n := range resp.Nodes {
+		for _, iface := range n.Interfaces {
+			iface.NodeID = n.ID
+			all = append(all, iface)
+		}
+	}
+	return all, nil
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Pre-cluster networking — bond creation
+// ────────────────────────────────────────────────────────────────────────────
+
+// CreateBondParams maps to CreateBondParams in the OpenAPI spec.
+// POST /v2/network/bonds is only valid on a node that is NOT yet part of a cluster.
+type CreateBondParams struct {
+	Name   string   `json:"name"`
+	Slaves []string `json:"slaves"`
+}
+
+// CreateBond calls POST /v2/network/bonds on the target host.
+// Only valid on free (pre-cluster) nodes.
+func CreateBond(host, token string, params CreateBondParams, insecureSkipVerify bool) (*CreateBondParams, error) {
+	rc := newRestClient(host, insecureSkipVerify)
+	var result CreateBondParams
+	if err := rc.doJSON(http.MethodPost, "/network/bonds", &token, params, &result); err != nil {
+		return nil, fmt.Errorf("POST /v2/network/bonds: %w", err)
+	}
+	return &result, nil
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Pre-cluster networking — interface groups
+// ────────────────────────────────────────────────────────────────────────────
+
+// NodeInterfaceParams maps to NodeInterfaceParams in the OpenAPI spec.
+// Used inside InterfaceGroupParams to specify which interface on which node
+// should be assigned to the group.
+type NodeInterfaceParams struct {
+	NodeID        int64  `json:"nodeId"`
+	InterfaceName string `json:"interfaceName,omitempty"`
+}
+
+// BondInterfaceNetworkParams maps to BondInterfaceNetworkParams in the OpenAPI spec.
+// Controls the bonding mode for an interface group whose type is "Bond".
+type BondInterfaceNetworkParams struct {
+	BondingMode string `json:"bondingMode,omitempty"` // "ActiveBackup" | "802_3ad"
+}
+
+// InterfaceGroupNetworkParams maps to InterfaceGroupNetworkParams in the OpenAPI spec.
+// Carries optional MTU and bond-mode settings for an interface group.
+type InterfaceGroupNetworkParams struct {
+	MTU                 *int32                      `json:"mtu,omitempty"`
+	BondInterfaceParams *BondInterfaceNetworkParams `json:"bondInterfaceParams,omitempty"`
+}
+
+// InterfaceGroupParams maps to InterfaceGroupParams in the OpenAPI spec.
+// Used as the body for POST /v2/network/interface-groups and
+// PUT /v2/network/interface-groups/{name}.
+type InterfaceGroupParams struct {
+	Name                string                       `json:"name"`
+	Type                string                       `json:"type"` // "Bond" | "Loopback"
+	NodeInterfaceParams []NodeInterfaceParams        `json:"nodeInterfaceParams"`
+	NetworkParams       *InterfaceGroupNetworkParams `json:"networkParams,omitempty"`
+}
+
+// InterfaceGroup extends InterfaceGroupParams with the server-assigned ID.
+// Returned by POST and GET responses.
+type InterfaceGroup struct {
+	InterfaceGroupParams
+	ID int32 `json:"id,omitempty"`
+}
+
+// InterfaceGroupsResponse maps to InterfaceGroups in the OpenAPI spec.
+type InterfaceGroupsResponse struct {
+	InterfaceGroups []InterfaceGroup `json:"interfaceGroups,omitempty"`
+}
+
+// GetInterfaceGroups calls GET /v2/network/interface-groups and returns all
+// interface groups visible from the target host (node or cluster).
+func GetInterfaceGroups(host, token string, insecureSkipVerify bool) ([]InterfaceGroup, error) {
+	rc := newRestClient(host, insecureSkipVerify)
+	var resp InterfaceGroupsResponse
+	if err := rc.doJSON(http.MethodGet, "/network/interface-groups", &token, nil, &resp); err != nil {
+		return nil, fmt.Errorf("GET /v2/network/interface-groups: %w", err)
+	}
+	return resp.InterfaceGroups, nil
+}
+
+// CreateInterfaceGroup calls POST /v2/network/interface-groups.
+// Returns the created InterfaceGroup (includes server-assigned id).
+func CreateInterfaceGroup(host, token string, params InterfaceGroupParams, insecureSkipVerify bool) (*InterfaceGroup, error) {
+	rc := newRestClient(host, insecureSkipVerify)
+	var result InterfaceGroup
+	if err := rc.doJSON(http.MethodPost, "/network/interface-groups", &token, params, &result); err != nil {
+		return nil, fmt.Errorf("POST /v2/network/interface-groups: %w", err)
+	}
+	return &result, nil
+}
+
+// UpdateInterfaceGroup calls PUT /v2/network/interface-groups/{name}.
+// Returns the updated InterfaceGroup.
+//
+// The Cohesity API returns HTTP 500 with "no changes made" when the PUT body
+// is identical to the existing group config. This is treated as success: the
+// existing group is fetched and returned so the caller always gets a valid
+// InterfaceGroup back.
+func UpdateInterfaceGroup(host, token, name string, params InterfaceGroupParams, insecureSkipVerify bool) (*InterfaceGroup, error) {
+	rc := newRestClient(host, insecureSkipVerify)
+	path := fmt.Sprintf("/network/interface-groups/%s", name)
+	var result InterfaceGroup
+	if err := rc.doJSON(http.MethodPut, path, &token, params, &result); err != nil {
+		// The API returns HTTP 500 with body "no changes made" when the desired
+		// state already matches the live config. Treat this as a successful no-op
+		// by returning the existing group fetched from the list endpoint.
+		// We assert both the status code and the message to avoid swallowing
+		// unrelated 500 errors that happen to contain the same phrase.
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusInternalServerError &&
+			strings.Contains(apiErr.Body, "no changes made") {
+			groups, listErr := GetInterfaceGroups(host, token, insecureSkipVerify)
+			if listErr != nil {
+				return nil, fmt.Errorf("PUT /v2/network/interface-groups/%s (no-op fallback): %w", name, listErr)
+			}
+			for i := range groups {
+				if groups[i].Name == name {
+					return &groups[i], nil
+				}
+			}
+		}
+		return nil, fmt.Errorf("PUT /v2/network/interface-groups/%s: %w", name, err)
+	}
+	return &result, nil
+}
+
+// DeleteInterfaceGroup calls DELETE /v2/network/interface-groups/{name}.
+// The API returns 204 No Content on success.
+func DeleteInterfaceGroup(host, token, name string, insecureSkipVerify bool) error {
+	rc := newRestClient(host, insecureSkipVerify)
+	path := fmt.Sprintf("/network/interface-groups/%s", name)
+	if err := rc.doJSON(http.MethodDelete, path, &token, nil, nil); err != nil {
+		return fmt.Errorf("DELETE /v2/network/interface-groups/%s: %w", name, err)
+	}
+	return nil
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Interface-group VIPs — VLAN API  (native/untagged VLAN ID 0)
+// ────────────────────────────────────────────────────────────────────────────
+
+// ClusterVlanParams maps to CreateClusterVlanParams / ClusterVlanParams in the
+// OpenAPI spec. Used for POST /network/vlans and PUT /network/vlans/{name}.
+//
+// vlanInterfaceGroupName format: "<interface_group_name>.<vlan_id>"
+// For native (untagged) VIPs use vlan_id = 0, e.g. "intf_group1.0".
+// ────────────────────────────────────────────────────────────────────────────
+// VIP / VLAN management — v1 API
+//
+// CONFIRMED by Chrome DevTools capture + live testing (Cohesity 7.4.x):
+//   The UI uses the v1 public API, not v2/network/vlans.
+//   v2/network/vlans returns 500 KInternalError for PUT/POST on VID-0 entries.
+//
+//   UI flow:
+//     1. GET  /irisservices/api/v1/public/vlans/{ifaceGroupName}   → check existence
+//     2. PUT  /irisservices/api/v1/public/vlans/0                  → create OR update
+//            body: { id:0, ifaceGroupName, ips, subnet:{ip,netmaskBits},
+//                    gateway, hostname, addToClusterPartition:true,
+//                    subnetV6:{}, dnsDelegationZones:[] }
+//     3. "Remove" VIPs → PUT with ips:[] (same body, empty ips slice)
+//            DELETE is NOT supported for native VLANs (vlan-id=0). The server
+//            returns 400 "Can't delete primary vlan tagged interface for vlan-id 0"
+//            regardless of path or query params. Clearing VIPs requires a PUT
+//            with the same subnet/gateway/fqdn but ips:[]. See ClearClusterVlanIPs.
+// ────────────────────────────────────────────────────────────────────────────
+
+// DnsDelegationZone represents one Inbound DNS zone for a VLAN VIP entry.
+// Maps to the "Inbound DNS" section in Settings → Networking → VIPs.
+//   name              — DNS zone name (e.g. "backup.example.local")
+//   dns_zone_vips     — VIPs that act as DNS servers for this zone
+//   dns_zone_resolved_vips — VIPs to which zone queries are resolved
+type DnsDelegationZone struct {
+	Name                string   `json:"dnsZoneName"`
+	DNSZoneVIPs         []string `json:"dnsZoneVips,omitempty"`
+	DNSZoneResolvedVIPs []string `json:"dnsZoneResolvedVips,omitempty"`
+}
+
+// ClusterVlanParams is the Terraform-facing representation of a VLAN VIP entry.
+// Fields map to the v1 public VLAN schema.
+type ClusterVlanParams struct {
+	// VlanInterfaceGroupName is the full interface-group VLAN name, e.g. "intf_group2.0".
+	// Used as the resource identifier in Get/Delete; included in the PUT body.
+	VlanInterfaceGroupName string              `json:"ifaceGroupName,omitempty"`
+	// NumericID is the server-assigned integer id returned by GET /public/vlans/{name}.
+	// Required for DELETE /public/vlans/{id} — the DELETE endpoint only accepts int32.
+	NumericID              int                 `json:"-"`
+	IPs                    []string            `json:"ips,omitempty"`
+	Subnet                 string              `json:"-"` // CIDR string, e.g. "10.33.7.0/24" — split before sending
+	FQDN                   string              `json:"hostname,omitempty"`
+	Gateway                string              `json:"gateway,omitempty"`
+	DNSDelegationZones     []DnsDelegationZone `json:"-"` // expanded by UpsertClusterVlan
+}
+
+// v1VlanSubnet is the subnet object the v1 API expects.
+type v1VlanSubnet struct {
+	IP          string `json:"ip"`
+	NetmaskBits int    `json:"netmaskBits"`
+}
+
+// v1VlanBody is the full PUT body for the v1 VLAN endpoint.
+type v1VlanBody struct {
+	ID                    int                 `json:"id"` // always 0 for native VLAN
+	IfaceGroupName        string              `json:"ifaceGroupName"`
+	IPs                   []string            `json:"ips"`
+	Subnet                v1VlanSubnet        `json:"subnet"`
+	SubnetV6              struct{}            `json:"subnetV6"`
+	Gateway               string              `json:"gateway,omitempty"`
+	Hostname              string              `json:"hostname,omitempty"`
+	DNSDelegationZones    []DnsDelegationZone `json:"dnsDelegationZones"`
+	AddToClusterPartition bool                `json:"addToClusterPartition"`
+}
+
+// v1VlanResponse is the GET/PUT response shape from the v1 VLAN endpoint.
+type v1VlanResponse struct {
+	ID                 int                 `json:"id"`
+	IfaceGroupName     string              `json:"ifaceGroupName"`
+	IPs                []string            `json:"ips"`
+	Subnet             v1VlanSubnet        `json:"subnet"`
+	Gateway            string              `json:"gateway"`
+	Hostname           string              `json:"hostname"`
+	DNSDelegationZones []DnsDelegationZone `json:"dnsDelegationZones"`
+}
+
+// parseCIDR validates and splits a CIDR string like "10.33.7.0/24" into
+// network IP and prefix length. Uses net.ParseCIDR so both the IP address
+// and the prefix are validated; returns an error on malformed input.
+func parseCIDR(cidr string) (string, int, error) {
+	ip, ipNet, err := net.ParseCIDR(cidr)
+	if err != nil {
+		return "", 0, fmt.Errorf("invalid CIDR %q: %w", cidr, err)
+	}
+	_ = ip // ParseCIDR also validates the host address; we send the network IP
+	bits, _ := ipNet.Mask.Size()
+	return ipNet.IP.String(), bits, nil
+}
+
+// newV1RestClient returns a restClient whose baseURL points at the v1 public API.
+// It cannot reuse newRestClientWithTimeout because that function always appends /v2.
+func newV1RestClient(host string, insecureSkipVerify bool) *restClient {
+	transport := &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: insecureSkipVerify}, //nolint:gosec
+	}
+	return &restClient{
+		httpClient: &http.Client{
+			Transport: transport,
+			Timeout:   30 * time.Second,
+		},
+		baseURL: fmt.Sprintf("https://%s/irisservices/api/v1", host),
+	}
+}
+
+// GetClusterVlan calls GET /irisservices/api/v1/public/vlans/{ifaceGroupName}.
+// Returns nil, nil when the VLAN does not exist (404).
+func GetClusterVlan(host, token, vlanName string, insecureSkipVerify bool) (*ClusterVlanParams, error) {
+	rc := newV1RestClient(host, insecureSkipVerify)
+	path := fmt.Sprintf("/public/vlans/%s", vlanName)
+	var resp v1VlanResponse
+	if err := rc.doJSON(http.MethodGet, path, &token, nil, &resp); err != nil {
+		if isNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("GET v1/public/vlans/%s: %w", vlanName, err)
+	}
+	return &ClusterVlanParams{
+		VlanInterfaceGroupName: resp.IfaceGroupName,
+		NumericID:              resp.ID,
+		IPs:                    resp.IPs,
+		Subnet:                 fmt.Sprintf("%s/%d", resp.Subnet.IP, resp.Subnet.NetmaskBits),
+		FQDN:                   resp.Hostname,
+		Gateway:                resp.Gateway,
+		DNSDelegationZones:     resp.DNSDelegationZones,
+	}, nil
+}
+
+// UpsertClusterVlan creates or updates the native VLAN (VID 0) for an interface group
+// using PUT /irisservices/api/v1/public/vlans/0 — the only v1 endpoint that works for
+// both create and update regardless of whether the entry already exists.
+func UpsertClusterVlan(host, token string, params ClusterVlanParams, insecureSkipVerify bool) (*ClusterVlanParams, error) {
+	rc := newV1RestClient(host, insecureSkipVerify)
+
+	netIP, bits, err := parseCIDR(params.Subnet)
+	if err != nil {
+		return nil, fmt.Errorf("UpsertClusterVlan: %w", err)
+	}
+
+	// Always send a non-nil slice so the API receives "dnsDelegationZones":[]
+	// rather than null when no zones are configured.
+	zones := params.DNSDelegationZones
+	if zones == nil {
+		zones = []DnsDelegationZone{}
+	}
+
+	body := v1VlanBody{
+		ID:                    0,
+		IfaceGroupName:        params.VlanInterfaceGroupName,
+		IPs:                   params.IPs,
+		Subnet:                v1VlanSubnet{IP: netIP, NetmaskBits: bits},
+		SubnetV6:              struct{}{},
+		Gateway:               params.Gateway,
+		Hostname:              params.FQDN,
+		DNSDelegationZones:    zones,
+		AddToClusterPartition: true,
+	}
+
+	var resp v1VlanResponse
+	if err := rc.doJSON(http.MethodPut, "/public/vlans/0", &token, body, &resp); err != nil {
+		// 400 "No changes. Configuration is already up to date." — idempotent success.
+		if isNoChanges(err) {
+			log.Printf("[DEBUG] UpsertClusterVlan: %s already up to date", params.VlanInterfaceGroupName)
+			return &params, nil
+		}
+		return nil, fmt.Errorf("PUT v1/public/vlans/0 (group=%s): %w", params.VlanInterfaceGroupName, err)
+	}
+	return &ClusterVlanParams{
+		VlanInterfaceGroupName: resp.IfaceGroupName,
+		IPs:                    resp.IPs,
+		Subnet:                 fmt.Sprintf("%s/%d", resp.Subnet.IP, resp.Subnet.NetmaskBits),
+		FQDN:                   resp.Hostname,
+		Gateway:                resp.Gateway,
+		DNSDelegationZones:     resp.DNSDelegationZones,
+	}, nil
+}
+
+// ClearClusterVlanIPs removes all VIP addresses and DNS delegation zones from
+// the native VLAN (vlan_id=0) for the given interface-group name.
+//
+// CONFIRMED (Cohesity 7.4.x live test): DELETE /public/vlans/0 returns
+// 400 "Can't delete primary vlan tagged interface for vlan-id 0" — the server
+// forbids deleting a native (VID=0) VLAN entry entirely. The correct approach
+// is PUT with ips:[] and dnsDelegationZones:[].
+//
+// DNS delegation zones MUST be cleared in the same PUT as the IPs: the server
+// validates that dns_zone_vips/dns_zone_resolved_vips entries are VIPs that
+// exist on the VLAN. Sending zones that reference a VIP being removed returns
+// 400 KValidationError ("VIP X is not configured on vlan interface...").
+//
+// Returns nil when the VLAN does not exist (GET 404 → already gone, no-op).
+func ClearClusterVlanIPs(host, token, vlanName string, insecureSkipVerify bool) error {
+	existing, err := GetClusterVlan(host, token, vlanName, insecureSkipVerify)
+	if err != nil {
+		return fmt.Errorf("ClearClusterVlanIPs: lookup %s: %w", vlanName, err)
+	}
+	if existing == nil {
+		// No VLAN entry — nothing to clear.
+		return nil
+	}
+	if len(existing.IPs) == 0 && len(existing.DNSDelegationZones) == 0 {
+		// Already fully empty — idempotent no-op.
+		log.Printf("[DEBUG] ClearClusterVlanIPs: %s already has no IPs or zones", vlanName)
+		return nil
+	}
+	// PUT with ips:[] AND dnsDelegationZones:[] — must clear zones at the same
+	// time as IPs since the server rejects zones that reference removed VIPs.
+	cleared := ClusterVlanParams{
+		VlanInterfaceGroupName: existing.VlanInterfaceGroupName,
+		IPs:                    []string{},
+		Subnet:                 existing.Subnet,
+		FQDN:                   existing.FQDN,
+		Gateway:                existing.Gateway,
+		DNSDelegationZones:     []DnsDelegationZone{},
+	}
+	log.Printf("[INFO] ClearClusterVlanIPs: clearing VIPs+zones for %s (was ips=%v zones=%d)",
+		vlanName, existing.IPs, len(existing.DNSDelegationZones))
+	_, err = UpsertClusterVlan(host, token, cleared, insecureSkipVerify)
+	return err
+}
+
+// ────────────────────────────────────────────────────────────────────────────
 // HTTP helper
 // ────────────────────────────────────────────────────────────────────────────
 
@@ -642,6 +1072,9 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("cohesity API error %d: %s", e.StatusCode, e.Body)
 }
 
+// IsNotFound is the exported form of isNotFound for use by provider packages.
+func IsNotFound(err error) bool { return isNotFound(err) }
+
 // isNotFound returns true when err is an *APIError with status 404.
 func isNotFound(err error) bool {
 	if err == nil {
@@ -649,6 +1082,20 @@ func isNotFound(err error) bool {
 	}
 	if apiErr, ok := err.(*APIError); ok {
 		return apiErr.StatusCode == http.StatusNotFound
+	}
+	return false
+}
+
+// isNoChanges returns true when the v1 API responds with 400 "No changes.
+// Configuration is already up to date." — this is a successful no-op.
+func isNoChanges(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusBadRequest &&
+			strings.Contains(apiErr.Body, "No changes")
 	}
 	return false
 }

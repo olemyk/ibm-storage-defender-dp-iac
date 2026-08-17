@@ -1,5 +1,7 @@
 # Deployment Architecture
 
+> For VIP, Inbound DNS, and interface group configuration details, see [node_networking.md](node_networking.md).
+
 Detailed flow diagram for the IBM Storage Defender Data Protect VMware IaC deployment.
 
 ---
@@ -30,10 +32,11 @@ flowchart TD
         direction TB
         H["dataprotect_cluster resource\nibm-storage-defender/dataprotect provider\nCreate: REST API only — no SSH\nAdd node: SSH as support user (iris_cli)\nRemove node: REST API (⚠ known hang bug on 7.4.x)"]
         I["Cluster ID stored in Terraform state\nDrift-detected on every plan\nvia /v2/clusters REST API"]
-        H --> I
+        J["dataprotect_node_networking resource\nAdopts intf_group1 (bond0) via PUT\nCreates intf_group2 (bond1) if secondary NIC enabled"]
+        H --> I --> J
     end
 
-    subgraph VCENTER["VMware vSphere 8"]
+    subgraph VCENTER["VMware vSphere 8.0U3"]
         direction LR
         CL["Content Library\nOVF template"]
         VM1["node-01"] & VM2["node-02"] & VM3["node-03"]
@@ -68,15 +71,19 @@ defender_dp_vmware_cluster/
 ├── deploy.sh                 # Convenience wrapper: runs both modules in order
 │
 ├── vm_deploy/                # Module 1 — vSphere only
-│   ├── versions.tf           # vmware/vsphere ~> 2.12
+│   ├── versions.tf           # vmware/vsphere = 2.16.1 (pinned for ovf_mapping support)
 │   ├── variables.tf          # vCenter, placement, hardware, network, disk vars
-│   ├── main.tf               # vsphere_virtual_machine × num_nodes
-│   └── outputs.tf            # node_names, node_ips, first_node_ip, next_steps
+│   ├── main.tf               # vsphere_virtual_machine × num_nodes; ovf_mapping for dual-NIC
+│   ├── outputs.tf            # node_names, node_ips, first_node_ip, next_steps
+│   └── scripts/
+│       ├── deploy_vm_govc.sh # Alternative: deploy via govc library.deploy (used by null_resource)
+│       └── get_vm_uuid.sh    # Retrieve VM UUID for Terraform external data source
 │
 └── cluster_init/             # Module 2 — dataprotect provider only
-    ├── versions.tf           # ibm-storage-defender/dataprotect ~> 1.0
-    ├── variables.tf          # ssh/admin credentials, node_ips, cluster config
-    ├── main.tf               # dataprotect_cluster resource
+    ├── versions.tf           # ibm-storage-defender/dataprotect ~> 2.4
+    ├── variables.tf          # admin credentials, node_ips, cluster config, secondary-network pass-through
+    ├── main.tf               # dataprotect_cluster resource (REST-only, no SSH for create/remove)
+    ├── node_networking.tf    # dataprotect_node_networking — interface groups (intf_group1/2)
     └── outputs.tf            # cluster_id, node_ip_map, next_steps
 ```
 
@@ -111,8 +118,20 @@ ordering explicit and operator-controlled.
 |------|--------------------|--------|
 | Resolve vSphere objects | `data.*` sources | Datacenter, compute cluster, host, datastore(s), networks, content library |
 | Create VM folder | `vsphere_folder` | Optional; created automatically when `vm_folder` is set |
-| Clone OVA → VMs | `vsphere_virtual_machine` | One VM per node; OVF env XML injected via `guestinfo.ovfEnv` for static IP |
-| Attach extra disks | `disk {}` blocks | Metadata disk (SCSI unit 15+) and data disk (SCSI unit 30+); clustered mode only |
+| Clone OVA → VMs | `vsphere_virtual_machine` | One VM per node; OVF env XML injected via `guestinfo.ovfEnv` for static IP; `ovf_mapping` on each NIC for correct Content Library deploy |
+| Attach extra disks | `disk {}` blocks | Metadata (SCSI ctrl 1) and data (SCSI ctrl 2) disks in clustered/robo mode |
+
+#### Dual-NIC deploy (secondary network)
+
+When `enable_secondary_network = true` a second `vmxnet3` NIC is attached per VM.
+`ovf_mapping` on each `network_interface` block sets the unique key for the vCenter REST
+network-mapping map — without this, deploying from a Content Library item with two NICs
+returns HTTP 400 "Element already present in the map" because both NICs get `Key:""`.
+
+| NIC | Bond | vApp property | `ovf_mapping` value |
+|-----|------|---------------|---------------------|
+| Primary (frontend) | `bond0` | `dataIp` / `dataNetmask` / `dataGateway` | `DataNetwork` |
+| Secondary (backend) | `bond1` | `secondaryIp` / `secondaryNetmask` / `secondaryGateway` | `SecondaryNetwork` |
 
 ### Module 2 — cluster_init
 
@@ -122,6 +141,9 @@ ordering explicit and operator-controlled.
 | Store state | Terraform state file | Cluster ID and `node_ip_map` stored; `/v2/clusters/status` REST read on every plan |
 | Add node | `dataprotect_cluster` update | **⚠ SSH required (support_password must be SET).** SSH as `support` user → `iris_cli cluster add-nodes`; SSH must be enabled first in the Cohesity UI |
 | Remove node | `dataprotect_cluster` update | **REST only — no SSH.** `POST /v2/nodes/{id}/remove`; runs pre-checks first; polls until node drained. **⚠ Known bug on 7.4.x — removal may hang (see below)** |
+| Configure interface groups | `dataprotect_node_networking` | Adopts `intf_group1` (bond0) via PUT; creates `intf_group2` (bond1) when secondary NIC is enabled. Requires a formed cluster (`depends_on dataprotect_cluster`). |
+| Assign VIPs | `cluster_vips` block in `dataprotect_node_networking` | Sets VIPs via `PUT /irisservices/api/v1/public/vlans/0` (v1 API — v2 returns 500 for native VLANs). Multiple IPs per group supported; all share one `fqdn`. Maps to Settings → Networking → VIPs. |
+| Configure Inbound DNS | `dns_delegation_zones` in `cluster_vips` | Declares DNS zones the cluster is authoritative for. Cleared atomically with VIPs — no separate removal step needed. Maps to the "Inbound DNS" section per VIP in the UI. |
 
 ### Scale operations
 
@@ -238,9 +260,10 @@ SCSI controller 2   unit 30+   — data disks     (var.data_disk_count    × var
 | Data/metadata ratio (preferred) | x/y ≤ 16 | x/y ≤ 16 |
 
 > This IaC project was tested with the **16 TB (Large) edition** — `cohesity-esx-cluster-16-7.4.0_xx.ova`.
-> Terraform variable defaults (`metadata_disk_size_gb = 200`, `data_disk_size_gb = 200`) are below
-> the official minimums — suitable for lab use only. Use ≥ 256 GiB metadata and ≥ 512 GiB data
-> in production.
+> Terraform variable defaults (`metadata_disk_size_gb = 256`, `data_disk_size_gb = 512`) meet the
+> official minimums. For production deployments prefer ≥ 512 GiB metadata and ≥ 1024 GiB (1 TiB)
+> data disks to match IBM's preferred sizing. The legacy `_legacy_cluster_create/example.tfvars`
+> still references the old 200 GiB values and should not be used for new deployments.
 
 ---
 

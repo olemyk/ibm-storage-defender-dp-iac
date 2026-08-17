@@ -121,6 +121,78 @@ EOT
   default = []
 }
 
+# VIP configuration per interface group.
+# Each variable controls the native (untagged) VLAN VIPs for the corresponding
+# interface group resource in node_networking.tf via POST/PUT /network/vlans.
+#
+# intf_group1_vips → intf_group1 (primary NIC / bond0 / dport-vlan3)
+# intf_group2_vips → intf_group2 (secondary NIC / bond1 / dport-vlan7)
+#
+# Leave as the default empty object to skip VIP assignment for that group.
+# When ips is non-empty the provider will create or update the VLAN entry.
+
+variable "intf_group1_vips" {
+  description = <<EOT
+(Optional) VIP configuration for intf_group1 (primary interface group / bond0).
+Creates or updates the native VLAN entry (vlanInterfaceGroupName = "intf_group1.0").
+  ips                  — list of VIP IP addresses, e.g. ["10.33.3.35"]
+  subnet               — CIDR subnet, e.g. "10.33.3.0/24"
+  fqdn                 — FQDN (must be resolvable in DNS), e.g. "cluster.example.local"
+  gateway              — subnet gateway, e.g. "10.33.3.1"
+  dns_delegation_zones — optional inbound DNS zones (see Inbound DNS in the UI)
+Leave ips = [] (default) to skip VIP assignment for intf_group1.
+EOT
+  type = object({
+    ips     = list(string)
+    subnet  = string
+    fqdn    = string
+    gateway = string
+    dns_delegation_zones = optional(list(object({
+      name                   = string
+      dns_zone_vips          = optional(list(string), [])
+      dns_zone_resolved_vips = optional(list(string), [])
+    })), [])
+  })
+  default = {
+    ips                  = []
+    subnet               = ""
+    fqdn                 = ""
+    gateway              = ""
+    dns_delegation_zones = []
+  }
+}
+
+variable "intf_group2_vips" {
+  description = <<EOT
+(Optional) VIP configuration for intf_group2 (secondary interface group / bond1).
+Creates or updates the native VLAN entry (vlanInterfaceGroupName = "intf_group2.0").
+  ips                  — list of VIP IP addresses, e.g. ["10.33.7.135"]
+  subnet               — CIDR subnet, e.g. "10.33.7.0/24"
+  fqdn                 — FQDN (must be resolvable in DNS)
+  gateway              — subnet gateway, e.g. "10.33.7.1"
+  dns_delegation_zones — optional inbound DNS zones (see Inbound DNS in the UI)
+Leave ips = [] (default) to skip VIP assignment for intf_group2.
+EOT
+  type = object({
+    ips     = list(string)
+    subnet  = string
+    fqdn    = string
+    gateway = string
+    dns_delegation_zones = optional(list(object({
+      name                   = string
+      dns_zone_vips          = optional(list(string), [])
+      dns_zone_resolved_vips = optional(list(string), [])
+    })), [])
+  })
+  default = {
+    ips                  = []
+    subnet               = ""
+    fqdn                 = ""
+    gateway              = ""
+    dns_delegation_zones = []
+  }
+}
+
 variable "metadata_fault_tolerance" {
   description = <<EOT
 Metadata fault tolerance for the cluster.
@@ -301,6 +373,49 @@ variable "enable_secondary_network" {
   description = "(vm_deploy only) Attach a secondary NIC to every node."
   type        = bool
   default     = false
+}
+
+variable "secondary_network" {
+  description = "(vm_deploy only) Port group name for the secondary network. Pass-through."
+  type        = string
+  default     = ""
+  validation {
+    condition     = !var.enable_secondary_network || var.secondary_network != ""
+    error_message = "secondary_network must be set when enable_secondary_network is true."
+  }
+}
+
+variable "secondary_node_ips" {
+  description = "(vm_deploy only) Static IPs for the secondary NIC, one per node. Pass-through."
+  type        = list(string)
+  default     = []
+  validation {
+    # Checks non-empty rather than == num_nodes because cluster_init does not
+    # consume secondary_node_ips directly — it is a pass-through to vm_deploy,
+    # which enforces the exact per-node count in its own variables.tf.
+    condition     = !var.enable_secondary_network || length(var.secondary_node_ips) > 0
+    error_message = "secondary_node_ips must be set when enable_secondary_network is true."
+  }
+}
+
+variable "secondary_subnet_mask" {
+  description = "(vm_deploy only) Subnet mask for the secondary network. Pass-through."
+  type        = string
+  default     = ""
+  validation {
+    condition     = !var.enable_secondary_network || var.secondary_subnet_mask != ""
+    error_message = "secondary_subnet_mask must be set when enable_secondary_network is true."
+  }
+}
+
+variable "secondary_gateway" {
+  description = "(vm_deploy only) Default gateway for the secondary network. Pass-through."
+  type        = string
+  default     = ""
+  validation {
+    condition     = !var.enable_secondary_network || var.secondary_gateway != ""
+    error_message = "secondary_gateway must be set when enable_secondary_network is true."
+  }
 }
 
 variable "metadata_disk_count" {

@@ -50,7 +50,8 @@ func New() *schema.Provider {
 			},
 		},
 		ResourcesMap: map[string]*schema.Resource{
-			"dataprotect_cluster": resourceCluster(),
+			"dataprotect_cluster":         resourceCluster(),
+			"dataprotect_node_networking": resourceNodeNetworking(),
 		},
 		ConfigureFunc: providerConfigure,
 	}
@@ -58,11 +59,11 @@ func New() *schema.Provider {
 
 // ProviderMeta is stored in the provider meta and passed to all resource funcs.
 type ProviderMeta struct {
-	NodeIP              string
-	AdminUsername       string
-	AdminPassword       string
-	AdminDomain         string
-	AllowUnverifiedSSL  bool
+	NodeIP             string
+	AdminUsername      string
+	AdminPassword      string
+	AdminDomain        string
+	AllowUnverifiedSSL bool
 }
 
 func providerConfigure(d *schema.ResourceData) (interface{}, error) {
@@ -74,4 +75,3 @@ func providerConfigure(d *schema.ResourceData) (interface{}, error) {
 		AllowUnverifiedSSL: d.Get("allow_unverified_ssl").(bool),
 	}, nil
 }
-

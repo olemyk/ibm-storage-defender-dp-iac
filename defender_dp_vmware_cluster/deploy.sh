@@ -605,7 +605,10 @@ run_vms() {
 run_cluster() {
   phase_header "Phase 2: Cluster Initialisation (cluster_init)"
   cd "${SCRIPT_DIR}/cluster_init"
-  terraform init -upgrade
+  # Use terraform init without -upgrade so the locally installed provider binary
+  # is used as-is. -upgrade would force a re-download from GitHub and overwrite
+  # the locally built binary with a release that may be missing new resources.
+  terraform init
   terraform plan  -var-file="${TFVARS_FILE}" -out=tfplan
   terraform apply tfplan
 }

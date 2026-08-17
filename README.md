@@ -17,7 +17,7 @@ The project is structured as **two independent modules** with a single shared `t
 Each module has its own Terraform state file. This separation enforces safe scale-up / scale-down
 sequencing and gives the cluster lifecycle proper idempotent state management via the Cohesity REST API.
 
-> **Tested on** VMware vSphere 8.0 · IBM Storage Defender Data Protect (Cohesity) 7.4.x
+> **Tested on** VMware vSphere 8.0U3 · IBM Storage Defender Data Protect (Cohesity) 7.4.x
 
 ---
 
@@ -160,9 +160,8 @@ The limits below apply **per node** and govern both initial disk sizing and futu
 | **Data/metadata size ratio (max)** | x/y ≤ 20 | x/y ≤ 20 |
 | **Data/metadata size ratio (preferred)** | x/y ≤ 16 | x/y ≤ 16 |
 
-> **Terraform defaults** — `metadata_disk_size_gb = 200` and `data_disk_size_gb = 200` are below
-> the official minimums for both editions. These are acceptable for **lab/test deployments only**.
-> For production, set at least `metadata_disk_size_gb = 256` and `data_disk_size_gb = 512`.
+> **Terraform defaults** — `metadata_disk_size_gb = 256` and `data_disk_size_gb = 512` match
+> the official production minimums for both editions.
 > See the [Extra disks variable reference](#extra-disks-vm_deploy-clustered-mode-only) for
 > all configurable disk variables.
 
@@ -263,6 +262,21 @@ export TF_VAR_vsphere_password="YourVCenterPassword"
 `deploy.sh` runs `vm_deploy` → waits 10 minutes for firstboot → runs `cluster_init`.
 Override the boot wait: `export BOOT_WAIT_SECONDS=300 && ./deploy.sh`
 
+> **After the first `cluster_init` apply — two required follow-up steps:**
+>
+> Cohesity forces a mandatory password change on the `admin` account immediately after
+> cluster creation. The provider completes with `status = "pending_password_change"` and
+> the `dataprotect_node_networking` resources are **not yet applied**.
+>
+> 1. **Change the password** — log in to the Cohesity UI and set a new `admin` password.
+> 2. **Export the new password** and re-run cluster:
+>    ```bash
+>    export TF_VAR_admin_password="YourNewPassword"
+>    ./deploy.sh cluster
+>    ```
+>    This second apply authenticates with the new password, refreshes the cluster state,
+>    and applies the `dataprotect_node_networking` interface group configuration.
+
 ---
 
 ### 4.2 deploy.sh modes
@@ -323,11 +337,29 @@ terraform apply -var-file=../terraform.tfvars
 # Wait for nodes to fully boot (~10–15 minutes for firstboot to complete)
 sleep 600
 
-# --- Module 2: initialise cluster ---
+# --- Module 2: initialise cluster (first apply) ---
 cd ../cluster_init
 terraform init
 terraform plan  -var-file=../terraform.tfvars
 terraform apply -var-file=../terraform.tfvars
+# → Provider completes with status="pending_password_change".
+#   Cohesity forces a mandatory admin password change after cluster creation.
+#   dataprotect_node_networking resources are NOT applied yet.
+```
+
+**After the first `cluster_init` apply:**
+
+1. Log in to the Cohesity UI (`https://<node-01-ip>`) and change the `admin` password.
+2. Export the new password and run a second apply to refresh cluster state and apply network config:
+
+```bash
+export TF_VAR_admin_password="YourNewPassword"
+
+cd cluster_init   # if not already there
+terraform plan  -var-file=../terraform.tfvars
+terraform apply -var-file=../terraform.tfvars
+# → Authenticates with new password, marks cluster active, applies
+#   dataprotect_node_networking interface group configuration.
 ```
 
 ---
@@ -407,15 +439,15 @@ Disk sizing is governed by the Virtual Edition edition — see [hardware require
 
 | Variable | Default | Min (prod) | Description |
 |----------|---------|------------|-------------|
-| `boot_disk_size_gb` | `200` | 250 GiB | GiB for the boot disk (disk0) — matches OVA size; rarely needs changing |
+| `boot_disk_size_gb` | `250` | 250 GiB | GiB for the boot disk (disk0) — matches OVA size; rarely needs changing |
 | `metadata_disk_count` | `1` | 1 | Number of metadata disks per node |
-| `metadata_disk_size_gb` | `200` | **256 GiB** | GiB per metadata disk — official minimum is 256 GiB (preferred 512 GiB) |
+| `metadata_disk_size_gb` | `256` | **256 GiB** | GiB per metadata disk — official minimum is 256 GiB (preferred 512 GiB) |
 | `data_disk_count` | `1` | 1 | Number of data disks per node |
-| `data_disk_size_gb` | `200` | **512 GiB** | GiB per data disk — official minimum is 512 GiB (preferred 1 TiB) |
+| `data_disk_size_gb` | `512` | **512 GiB** | GiB per data disk — official minimum is 512 GiB (preferred 1 TiB) |
 
-> **Note:** The Terraform variable validations enforce `>= 150 GiB` (a legacy code minimum).
-> The **official per-edition minimums** are stricter: 256 GiB for metadata, 512 GiB for data.
-> Always size to the edition limits above — not to the Terraform variable floor.
+> **Note:** The Terraform variable validations allow values down to `>= 150 GiB` (a legacy code
+> floor for lab use). The **official per-edition minimums** are stricter: 256 GiB for metadata,
+> 512 GiB for data. Always size to the edition limits above for production deployments.
 
 #### Cluster configuration *(cluster_init)*
 
