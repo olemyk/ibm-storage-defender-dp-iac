@@ -118,7 +118,10 @@ download_repo_zip() {
   fi
 
   # GitHub ZIP contains a single top-level directory named <repo>-<branch>/
-  inner_dir="$(unzip -Z1 "${zip}" | head -1 | cut -d/ -f1)"
+  # Write the listing to a file first — any pipeline from unzip causes SIGPIPE
+  # when the reader closes early, and set -o pipefail turns that into a fatal error.
+  unzip -Z1 "${zip}" > "${tmp}/listing.txt" 2>/dev/null
+  inner_dir="$(head -1 "${tmp}/listing.txt" | cut -d/ -f1)"
 
   if [[ -z "${inner_dir}" ]]; then
     rm -rf "${tmp}"
