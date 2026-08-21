@@ -83,17 +83,23 @@ BINARY_LOCAL="${DIST_DIR}/${BINARY_NAME}_${PLATFORM}"
 
 if [[ "${BUILD}" == "true" ]]; then
   echo "Building provider for ${PLATFORM}..."
+  if ! command -v go &>/dev/null; then
+    echo "ERROR: 'go' not found in PATH — cannot use --build on this machine." >&2
+    echo "       Copy a pre-built binary to dist/ and use --local instead." >&2
+    exit 1
+  fi
   # Read VERSION from build.sh so the installed binary always carries the correct
   # version string. Falls back to "dev" if build.sh is missing or has no VERSION.
   # Use parameter expansion to strip the surrounding quotes from: VERSION="2.4.0"
   _raw=$(grep -m1 '^VERSION=' "${PROVIDER_DIR}/build.sh" 2>/dev/null | cut -d= -f2)
   PROVIDER_BUILD_VERSION="${_raw//\"/}"
   PROVIDER_BUILD_VERSION="${PROVIDER_BUILD_VERSION:-dev}"
-  (cd "${PROVIDER_DIR}" && \
-    GOOS="${OS}" GOARCH="${ARCH}" go build \
+  (set -euo pipefail; cd "${PROVIDER_DIR}" && \
+    CGO_ENABLED=0 GOOS="${OS}" GOARCH="${ARCH}" go build \
+      -trimpath \
       -ldflags "-X main.providerVersion=${PROVIDER_BUILD_VERSION}" \
       -o "${BINARY_LOCAL}" \
-      .)
+      .) || { echo "ERROR: go build failed." >&2; exit 1; }
   echo "Build complete: ${BINARY_LOCAL} (version ${PROVIDER_BUILD_VERSION})"
   LOCAL=true   # after a local build, install from dist/
 fi

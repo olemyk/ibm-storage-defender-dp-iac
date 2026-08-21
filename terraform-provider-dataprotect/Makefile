@@ -1,10 +1,18 @@
 BINARY   := terraform-provider-dataprotect
-VERSION  ?= 1.0.0
+VERSION  ?= 2.5.3
 DIST     := $(CURDIR)/dist
 GOFMT    := gofmt -s
 
 # All supported build targets
 PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
+
+# CGO_ENABLED=0 is required for all targets.
+# Without it, a build on a Linux host (e.g. Ubuntu 22.04 / glibc 2.34) produces
+# a dynamically linked binary that crashes on RHEL 8 / glibc 2.28 with:
+#   "Failed to read any lines from plugin's stdout"
+# macOS cross-compiles are naturally static, but Linux host builds are not.
+# -trimpath removes local build paths for reproducible binaries.
+export CGO_ENABLED := 0
 
 .PHONY: build test vet fmt install clean help
 
@@ -16,7 +24,9 @@ build:
 	  arch=$$(echo $$platform | cut -d/ -f2); \
 	  out=$(DIST)/$(BINARY)_$${os}_$${arch}; \
 	  echo "Building $${os}/$${arch} → $${out}"; \
-	  GOOS=$${os} GOARCH=$${arch} go build -o "$${out}" . ; \
+	  GOOS=$${os} GOARCH=$${arch} go build -trimpath \
+	    -ldflags "-X main.providerVersion=$(VERSION)" \
+	    -o "$${out}" . ; \
 	done
 	@echo ""
 	@echo "Binaries in $(DIST):"

@@ -97,15 +97,26 @@ brew install terraform govc aria2
 
 **RHEL / Rocky / AlmaLinux:**
 ```bash
-dnf install -y dnf-plugins-core
-dnf config-manager --add-repo https://rpm.releases.hashicorp.com/RHEL/hashicorp.repo
-dnf install -y terraform aria2
+# Add HashiCorp repo by downloading the .repo file directly (avoid dnf config-manager URL truncation bug)
+curl -fsSL https://rpm.releases.hashicorp.com/RHEL/hashicorp.repo \
+  -o /etc/yum.repos.d/hashicorp.repo
+dnf install -y terraform
 
-curl -Lo /usr/local/bin/govc \
-  "https://github.com/vmware/govmomi/releases/latest/download/govc_Linux_x86_64.tar.gz" \
-  | tar -xz -C /usr/local/bin govc
-chmod +x /usr/local/bin/govc
+curl -Lo /tmp/govc.tar.gz \
+  "https://github.com/vmware/govmomi/releases/latest/download/govc_Linux_x86_64.tar.gz"
+tar -xz -C /usr/local/bin -f /tmp/govc.tar.gz govc && chmod +x /usr/local/bin/govc
 ```
+
+> **Note — RHEL 8 with active subscription:** The HashiCorp repo requires `https://rpm.releases.hashicorp.com`
+> to be reachable. If you get a 404 on `repomd.xml`, a stale repo entry from a previous
+> `dnf config-manager --add-repo` run may exist. Clean it up first:
+> ```bash
+> # List and remove any broken hashicorp entries
+> ls /etc/yum.repos.d/ | grep hashicorp
+> rm -f /etc/yum.repos.d/hashicorp.rep   # broken entry (no trailing 'o')
+> rm -f /etc/yum.repos.d/hashicorp.repo  # remove old entry before re-adding
+> # Then re-run the curl command above
+> ```
 
 **Ubuntu / Debian:**
 ```bash
@@ -238,24 +249,79 @@ cd defender_dp_vmware_cluster
 
 ### 4.1 Quick start
 
+#### Option A — Bootstrap from scratch (no git clone needed)
+
+Run a single `curl` command on any Linux machine with `terraform` installed.
+The script downloads the required files, installs the provider, and prints the next steps:
+
 ```bash
+curl -fsSL https://raw.githubusercontent.com/olemyk/ibm-storage-defender-dp-iac/main/bootstrap.sh | bash
+```
+
+Or download and inspect it first:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/olemyk/ibm-storage-defender-dp-iac/main/bootstrap.sh -o bootstrap.sh
+chmod +x bootstrap.sh && ./bootstrap.sh
+```
+
+> **What `bootstrap.sh` does** (no git clone, no manual file list):
+>
+> 1. Downloads the repo as a single ZIP from GitHub — one request, always in sync with `main`
+> 2. Extracts `install-provider.sh` and the full `defender_dp_vmware_cluster/` tree (Terraform state, lock files, and `.terraform/` cache are excluded)
+> 3. Installs `govc` to `/usr/local/bin/govc` — skipped if already present; pass `--skip-govc` to skip explicitly
+> 4. Runs `install-provider.sh` which downloads the pre-built provider binary from the GitHub Release and installs it into `~/.terraform.d/plugins/`
+>
+> Prerequisites: `curl`, `unzip`, `terraform >= 1.9`.
+>
+> Pass `--skip-govc` to skip the `govc` install step:
+> ```bash
+> ./bootstrap.sh --skip-govc
+> ```
+
+After `bootstrap.sh` completes:
+
+```bash
+cd defender_dp_vmware_cluster
+
+# 1. Fill in your variables
+cp example.tfvars terraform.tfvars
+vi terraform.tfvars
+
+# 2. Set sensitive credentials — never store these in terraform.tfvars
+export TF_VAR_vsphere_password="YourVCenterPassword"
+# export TF_VAR_admin_password="admin"          # default on a fresh node
+# export TF_VAR_support_password="Pass14+Chars" # scale-up only
+
+# 3. Deploy
+./deploy.sh
+```
+
+---
+
+#### Option B — Clone the full repository
+
+```bash
+git clone https://github.com/olemyk/ibm-storage-defender-dp-iac.git
+cd ibm-storage-defender-dp-iac
+
+# Install the custom dataprotect provider (once per machine)
+./install-provider.sh
+
 cd defender_dp_vmware_cluster
 
 # 1. Copy and fill in the shared variable file
 cp example.tfvars terraform.tfvars
 vi terraform.tfvars
 
-# 2. Install the custom dataprotect provider (once per machine)
-cd .. && ./install-provider.sh && cd defender_dp_vmware_cluster
-
-# 3. Set sensitive credentials — never store these in terraform.tfvars
+# 2. Set sensitive credentials — never store these in terraform.tfvars
 export TF_VAR_vsphere_password="YourVCenterPassword"
 # admin_password defaults to "admin" on a fresh node — override if changed:
 # export TF_VAR_admin_password="admin"
 # support_password is only needed for node scale-up:
 # export TF_VAR_support_password="YourStrong@Pass14Chars"
 
-# 4. Full deployment (vm_deploy → wait → cluster_init)
+# 3. Full deployment (vm_deploy → wait → cluster_init)
 ./deploy.sh
 ```
 

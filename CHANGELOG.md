@@ -6,6 +6,71 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [2.5.3] — 2025-08-21
+
+### Fixed
+
+#### Provider build — `CGO_ENABLED=0` enforced in `Makefile` and `build.sh`
+
+The GitHub Actions release workflow (`make build`) ran on Ubuntu (glibc 2.34) without
+`CGO_ENABLED=0`, producing a **dynamically linked** binary. This binary failed on
+RHEL 8 / glibc 2.28 with:
+
+```
+Failed to read any lines from plugin's stdout
+```
+
+Fixed by setting `export CGO_ENABLED := 0` in the Makefile and `CGO_ENABLED=0` in
+`build.sh` and `install-provider.sh --build`. All four platform binaries are now
+fully **statically linked** — no glibc dependency, runs on any Linux distribution.
+
+`-trimpath` also added to all build paths to produce reproducible binaries.
+
+#### `install-provider.sh --build` — fails fast when `go` is not in PATH
+
+Previously, if `go` was not installed on the target machine, the `go build` subshell
+exited silently and the script fell through to `--local`, installing whatever stale
+binary was already in `dist/` without any error message.
+
+Now emits a clear error and exits immediately:
+```
+ERROR: 'go' not found in PATH — cannot use --build on this machine.
+       Copy a pre-built binary to dist/ and use --local instead.
+```
+
+#### `bootstrap.sh` — switched from per-file downloads to single repo ZIP
+
+Previously downloaded 19 individual files via `raw.githubusercontent.com`. Any new
+file added to the repo required a manual update to `bootstrap.sh`.
+
+Now downloads the repo as a single ZIP (`/archive/refs/heads/main.zip`) — one request,
+always in sync with `main`. Extracts `install-provider.sh` and `defender_dp_vmware_cluster/`
+into the current directory, skipping state files and provider caches.
+
+#### `bootstrap.sh` — govc installed automatically
+
+`govc` is now downloaded and installed to `/usr/local/bin/govc` during bootstrap.
+Without `govc`, all vCenter object lookups in the pre-flight validation script fail
+with `[FAIL] govc not found in PATH`. Pass `--skip-govc` to skip.
+
+#### README — RHEL 8 Terraform install instructions fixed
+
+`dnf config-manager --add-repo <URL>` truncates the `.repo` suffix, creating a broken
+repo entry (`hashicorp.rep`) that returns 404 on `repomd.xml`. Fixed to download the
+`.repo` file directly with `curl`:
+```bash
+curl -fsSL https://rpm.releases.hashicorp.com/RHEL/hashicorp.repo \
+  -o /etc/yum.repos.d/hashicorp.repo
+dnf install -y terraform unzip
+```
+
+#### CI — `peter-evans/create-pull-request` upgraded from `v6` to `v7`
+
+`v6` targets Node.js 20 which is deprecated on GitHub Actions runners (forced to Node 24).
+Updated to `v7` which natively targets Node.js 24.
+
+---
+
 ## [2.5.2] — 2025-08-18
 
 ### Added
@@ -946,7 +1011,8 @@ Initial public release of the IBM Storage Defender Data Protect VMware IaC proje
 
 ---
 
-[2.5.2]: https://github.com/IBM/ibm-storage-defender-vm-iac/releases/tag/v2.5.2
+[2.5.3]: https://github.com/olemyk/ibm-storage-defender-dp-iac/releases/tag/v2.5.3
+[2.5.2]: https://github.com/olemyk/ibm-storage-defender-dp-iac/releases/tag/v2.5.2
 [2.5.1]: https://github.com/IBM/ibm-storage-defender-vm-iac/releases/tag/v2.5.1
 [2.5.0]: https://github.com/IBM/ibm-storage-defender-vm-iac/releases/tag/v2.5.0
 [2.4.0]: https://github.com/IBM/ibm-storage-defender-vm-iac/releases/tag/v2.4.0
