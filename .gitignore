@@ -107,3 +107,4 @@ docs/*-plan.md
 
 # Local provider dev binary (built by go build, not for distribution)
 terraform-provider-dataprotect/terraform-provider-dataprotect
+static-route-plan.md
