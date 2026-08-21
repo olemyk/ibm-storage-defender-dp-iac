@@ -105,7 +105,7 @@ resolve_latest_tag() {
 # Download repo ZIP and extract what we need
 # ---------------------------------------------------------------------------
 download_repo_zip() {
-  local tmp zip inner_dir dest
+  local tmp zip inner_dir
 
   tmp="$(mktemp -d)"
   zip="${tmp}/repo.zip"
@@ -120,27 +120,32 @@ download_repo_zip() {
   # GitHub ZIP contains a single top-level directory named <repo>-<branch>/
   inner_dir="$(unzip -Z1 "${zip}" | head -1 | cut -d/ -f1)"
 
-  # Extract only the subdirectories we need
-  unzip -q -o "${zip}" \
-    "${inner_dir}/install-provider.sh" \
-    "${inner_dir}/defender_dp_vmware_cluster/*" \
-    -d "${tmp}"
+  if [[ -z "${inner_dir}" ]]; then
+    rm -rf "${tmp}"
+    warn "Could not determine ZIP inner directory — ZIP may be corrupt"
+    return 1
+  fi
 
-  # Move extracted content into the current directory (strip the inner_dir prefix)
+  # Extract the full ZIP into tmp/ — avoids glob quoting issues with old unzip 6.00
+  # on RHEL where quoted wildcard patterns are not expanded reliably.
+  unzip -q -o "${zip}" -d "${tmp}"
+
+  # Copy install-provider.sh
   cp -a "${tmp}/${inner_dir}/install-provider.sh" ./install-provider.sh
   chmod +x ./install-provider.sh
 
-  # defender_dp_vmware_cluster/ — copy whole tree, skip state/lock/cache files
-  rsync -a --exclude='terraform.tfstate*' \
-            --exclude='.terraform/' \
-            --exclude='*.lock.hcl' \
-            --exclude='tfplan' \
-            --exclude='terraform.tfvars' \
-            "${tmp}/${inner_dir}/defender_dp_vmware_cluster/" \
-            ./defender_dp_vmware_cluster/ 2>/dev/null \
-  || cp -a "${tmp}/${inner_dir}/defender_dp_vmware_cluster/." ./defender_dp_vmware_cluster/
+  # Copy defender_dp_vmware_cluster/ — skip state/lock/cache files that should
+  # never be overwritten on an existing working directory.
+  rsync -a \
+    --exclude='terraform.tfstate*' \
+    --exclude='.terraform/' \
+    --exclude='*.lock.hcl' \
+    --exclude='tfplan' \
+    --exclude='terraform.tfvars' \
+    "${tmp}/${inner_dir}/defender_dp_vmware_cluster/" \
+    ./defender_dp_vmware_cluster/
 
-  # Make scripts executable
+  # Make all scripts executable
   find ./defender_dp_vmware_cluster -name "*.sh" -exec chmod +x {} \;
 
   rm -rf "${tmp}"
