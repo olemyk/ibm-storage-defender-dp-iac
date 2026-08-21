@@ -52,6 +52,7 @@ func New() *schema.Provider {
 		ResourcesMap: map[string]*schema.Resource{
 			"dataprotect_cluster":         resourceCluster(),
 			"dataprotect_node_networking": resourceNodeNetworking(),
+			"dataprotect_static_route":    resourceStaticRoute(),
 		},
 		ConfigureFunc: providerConfigure,
 	}

@@ -473,3 +473,14 @@ variable "intf_group2_vips" {
   })
   default = { ips = [], subnet = "", fqdn = "", gateway = "", dns_delegation_zones = [] }
 }
+
+variable "static_routes" {
+  description = "(cluster_init only) Static routes to configure on the cluster. Pass-through to suppress undeclared-variable warning when using shared terraform.tfvars."
+  type = list(object({
+    interface_group     = string
+    destination_network = string
+    next_hop            = string
+    description         = optional(string, "")
+  }))
+  default = []
+}

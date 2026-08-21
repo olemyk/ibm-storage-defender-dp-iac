@@ -441,3 +441,28 @@ variable "data_disk_size_gb" {
   type        = number
   default     = 0
 }
+
+variable "static_routes" {
+  description = <<EOT
+(Optional) List of static routes to configure on the cluster.
+Each entry maps to one dataprotect_static_route resource.
+  interface_group     — interface group name, e.g. "intf_group1"
+  destination_network — CIDR notation, e.g. "0.0.0.0/0"
+  next_hop            — gateway IP address, e.g. "10.33.3.1"
+  description         — (optional) human-readable label
+
+Immutability: changing interface_group, destination_network, or next_hop destroys
+and recreates the route. Changing description alone does NOT trigger a
+destroy+recreate — the provider does not sync an empty description back from the
+API, so description drift is intentionally ignored on subsequent applies. To
+update a description on an already-created route, taint the resource manually.
+Leave as [] (default) to manage no static routes via Terraform.
+EOT
+  type = list(object({
+    interface_group     = string
+    destination_network = string
+    next_hop            = string
+    description         = optional(string, "")
+  }))
+  default = []
+}

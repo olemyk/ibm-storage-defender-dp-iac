@@ -965,9 +965,29 @@ func GetClusterVlan(host, token, vlanName string, insecureSkipVerify bool) (*Clu
 	}, nil
 }
 
+// isStaleVersion returns true when err is the 500 KClusterConfigServiceError that
+// the v1 VLAN API returns under concurrent writes — two PUTs read the same config
+// version, and the second one loses the optimistic-lock race.
+func isStaleVersion(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusInternalServerError &&
+			strings.Contains(apiErr.Body, "stale version")
+	}
+	return false
+}
+
 // UpsertClusterVlan creates or updates the native VLAN (VID 0) for an interface group
 // using PUT /irisservices/api/v1/public/vlans/0 — the only v1 endpoint that works for
 // both create and update regardless of whether the entry already exists.
+//
+// Retries up to 3 times with a short backoff on 500 "stale version" — this error
+// occurs when two VLAN PUTs execute concurrently (e.g. intf_group1 and intf_group2
+// both running in parallel during a fresh deploy). A retry re-reads the latest
+// config version and succeeds.
 func UpsertClusterVlan(host, token string, params ClusterVlanParams, insecureSkipVerify bool) (*ClusterVlanParams, error) {
 	rc := newV1RestClient(host, insecureSkipVerify)
 
@@ -995,23 +1015,36 @@ func UpsertClusterVlan(host, token string, params ClusterVlanParams, insecureSki
 		AddToClusterPartition: true,
 	}
 
-	var resp v1VlanResponse
-	if err := rc.doJSON(http.MethodPut, "/public/vlans/0", &token, body, &resp); err != nil {
+	const maxRetries = 3
+	for attempt := 1; attempt <= maxRetries; attempt++ {
+		var resp v1VlanResponse
+		putErr := rc.doJSON(http.MethodPut, "/public/vlans/0", &token, body, &resp)
+		if putErr == nil {
+			return &ClusterVlanParams{
+				VlanInterfaceGroupName: resp.IfaceGroupName,
+				IPs:                    resp.IPs,
+				Subnet:                 fmt.Sprintf("%s/%d", resp.Subnet.IP, resp.Subnet.NetmaskBits),
+				FQDN:                   resp.Hostname,
+				Gateway:                resp.Gateway,
+				DNSDelegationZones:     resp.DNSDelegationZones,
+			}, nil
+		}
 		// 400 "No changes. Configuration is already up to date." — idempotent success.
-		if isNoChanges(err) {
+		if isNoChanges(putErr) {
 			log.Printf("[DEBUG] UpsertClusterVlan: %s already up to date", params.VlanInterfaceGroupName)
 			return &params, nil
 		}
-		return nil, fmt.Errorf("PUT v1/public/vlans/0 (group=%s): %w", params.VlanInterfaceGroupName, err)
+		// 500 "stale version" — concurrent PUT lost the optimistic-lock race.
+		// Wait briefly and retry so the next attempt uses the updated version.
+		if isStaleVersion(putErr) && attempt < maxRetries {
+			log.Printf("[WARN] UpsertClusterVlan: stale version for %s (attempt %d/%d) — retrying in %ds",
+				params.VlanInterfaceGroupName, attempt, maxRetries, attempt*3)
+			time.Sleep(time.Duration(attempt*3) * time.Second)
+			continue
+		}
+		return nil, fmt.Errorf("PUT v1/public/vlans/0 (group=%s): %w", params.VlanInterfaceGroupName, putErr)
 	}
-	return &ClusterVlanParams{
-		VlanInterfaceGroupName: resp.IfaceGroupName,
-		IPs:                    resp.IPs,
-		Subnet:                 fmt.Sprintf("%s/%d", resp.Subnet.IP, resp.Subnet.NetmaskBits),
-		FQDN:                   resp.Hostname,
-		Gateway:                resp.Gateway,
-		DNSDelegationZones:     resp.DNSDelegationZones,
-	}, nil
+	return nil, fmt.Errorf("PUT v1/public/vlans/0 (group=%s): exceeded %d retries", params.VlanInterfaceGroupName, maxRetries)
 }
 
 // ClearClusterVlanIPs removes all VIP addresses and DNS delegation zones from
@@ -1056,6 +1089,118 @@ func ClearClusterVlanIPs(host, token, vlanName string, insecureSkipVerify bool) 
 		vlanName, existing.IPs, len(existing.DNSDelegationZones))
 	_, err = UpsertClusterVlan(host, token, cleared, insecureSkipVerify)
 	return err
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Static Routes  (v2 /network/routes)
+// ────────────────────────────────────────────────────────────────────────────
+
+// StaticRoute maps to StaticRouteParams in the v2 OpenAPI spec.
+// All fields except ID and MTU are required by the API on create.
+type StaticRoute struct {
+	ID                 string  `json:"id,omitempty"`
+	InterfaceGroup     string  `json:"interfaceGroup"`
+	DestinationNetwork string  `json:"destinationNetwork"`
+	NextHop            string  `json:"nextHop"`
+	Description        string  `json:"description,omitempty"`
+	MTU                *int64  `json:"mtu,omitempty"`
+}
+
+// staticRoutes is the envelope returned by GET /network/routes.
+type staticRoutes struct {
+	Routes []StaticRoute `json:"routes"`
+}
+
+// ListStaticRoutes returns all static routes configured on the cluster.
+func ListStaticRoutes(host, token string, insecureSkipVerify bool) ([]StaticRoute, error) {
+	rc := newRestClient(host, insecureSkipVerify)
+	var resp staticRoutes
+	if err := rc.doJSON(http.MethodGet, "/network/routes", &token, nil, &resp); err != nil {
+		return nil, fmt.Errorf("list static routes: %w", err)
+	}
+	return resp.Routes, nil
+}
+
+// GetStaticRoute returns a single route by its server-assigned ID, or nil if not found.
+func GetStaticRoute(host, token, routeID string, insecureSkipVerify bool) (*StaticRoute, error) {
+	routes, err := ListStaticRoutes(host, token, insecureSkipVerify)
+	if err != nil {
+		return nil, err
+	}
+	for i := range routes {
+		if routes[i].ID == routeID {
+			return &routes[i], nil
+		}
+	}
+	return nil, nil
+}
+
+// FindStaticRoute returns the route matching interfaceGroup + destinationNetwork, or nil.
+// Used to adopt a pre-existing route (e.g. the default gateway created at cluster formation).
+func FindStaticRoute(host, token, interfaceGroup, destinationNetwork string, insecureSkipVerify bool) (*StaticRoute, error) {
+	routes, err := ListStaticRoutes(host, token, insecureSkipVerify)
+	if err != nil {
+		return nil, err
+	}
+	for i := range routes {
+		if routes[i].InterfaceGroup == interfaceGroup && routes[i].DestinationNetwork == destinationNetwork {
+			return &routes[i], nil
+		}
+	}
+	return nil, nil
+}
+
+// IsRouteAlreadyExists returns true when err is the 500 KInternalError that
+// Cohesity returns when POST /network/routes targets a route that already exists.
+func IsRouteAlreadyExists(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusInternalServerError &&
+			strings.Contains(apiErr.Body, "Route already exists")
+	}
+	return false
+}
+
+// IsRouteProtected returns true when err is the 500 KInternalError that
+// Cohesity returns when attempting to delete a route the cluster refuses to
+// remove (e.g. the IPv4 default gateway when ip-preference=1).
+func IsRouteProtected(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusInternalServerError &&
+			strings.Contains(apiErr.Body, "Removal of IPv4 default route is not allowed")
+	}
+	return false
+}
+
+// AddStaticRoute creates a new static route and returns the created route (including its ID).
+func AddStaticRoute(host, token string, params StaticRoute, insecureSkipVerify bool) (*StaticRoute, error) {
+	rc := newRestClient(host, insecureSkipVerify)
+	var result StaticRoute
+	if err := rc.doJSON(http.MethodPost, "/network/routes", &token, params, &result); err != nil {
+		return nil, fmt.Errorf("add static route: %w", err)
+	}
+	return &result, nil
+}
+
+// DeleteStaticRoute removes a static route by its server-assigned ID.
+// A 404 response is treated as success (already gone).
+func DeleteStaticRoute(host, token, routeID string, insecureSkipVerify bool) error {
+	rc := newRestClient(host, insecureSkipVerify)
+	path := fmt.Sprintf("/network/routes/%s", routeID)
+	if err := rc.doJSON(http.MethodDelete, path, &token, nil, nil); err != nil {
+		if IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("delete static route %q: %w", routeID, err)
+	}
+	return nil
 }
 
 // ────────────────────────────────────────────────────────────────────────────

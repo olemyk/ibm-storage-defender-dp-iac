@@ -6,6 +6,111 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [2.5.2] — 2025-08-18
+
+### Added
+
+#### Provider — `dataprotect_static_route` resource (`resource_static_route.go`)
+
+New resource that manages static routes on the cluster via `POST /v2/network/routes`.
+One Terraform resource instance = one static route. All fields are `ForceNew` to match
+the Cohesity UI behaviour (Add / Delete only — no Edit action exists).
+
+| Attribute | Type | Notes |
+|-----------|------|-------|
+| `interface_group` | Required | Interface group name, e.g. `"intf_group1"` |
+| `destination_network` | Required | CIDR notation, e.g. `"0.0.0.0/0"` |
+| `next_hop` | Required | Gateway IP address |
+| `description` | Optional | Written once at creation; changing it alone does **not** trigger destroy+recreate (see below) |
+| `route_id` | Computed | Server-assigned ID; mirrors `id` for visibility in state |
+
+**Adopt-or-create:** if `POST /network/routes` returns `500 Route already exists` (e.g. the
+default gateway created at cluster formation), the provider finds the existing route by
+`interfaceGroup` + `destinationNetwork` and adopts its server-assigned ID into state — no
+error, no cluster change.
+
+**Protected-delete:** if `DELETE /network/routes/{id}` returns `500 Removal of IPv4 default
+route is not allowed`, the provider removes the route from Terraform state only — the route
+remains on the cluster.
+
+**Description drift:** the API omits `description` for routes that have none. The Read
+function only syncs `description` from the API when the API returns a non-empty value,
+preventing a ForceNew destroy+recreate loop on every apply when the route has no description.
+
+#### `cluster_init/static_routes.tf` — static route resource block
+
+`for_each` resource block iterating `var.static_routes`. Routes are keyed by
+`"<interface_group>:<destination_network>"` so each route is tracked independently.
+
+#### `cluster_init/variables.tf` — `static_routes` variable
+
+Typed `list(object)` variable for static route declarations. Defaults to `[]`
+(no routes managed). Added as a pass-through stub in `vm_deploy/variables.tf` to
+suppress "undeclared variable" warnings when using the shared `terraform.tfvars`.
+
+#### `terraform.tfvars` — `static_routes` example block
+
+Commented example showing two routes (one per interface group).
+
+### Fixed
+
+#### Provider — `UpsertClusterVlan` stale-version retry (`rest.go`)
+
+When `intf_group1` and `intf_group2` VIP configuration runs in parallel during a fresh
+deploy, both `PUT /public/vlans/0` calls read the same cluster config version and the
+second loses the optimistic-lock race with `500 KClusterConfigServiceError: stale version`.
+
+Fixed by wrapping the PUT in a retry loop (up to 3 attempts, `3s × attempt` backoff).
+A retry re-reads the updated version from the server and succeeds on the next attempt.
+
+#### Provider — `resourceNodeNetworkingDelete` rejects undeletable interface groups (`resource_node_networking.go`)
+
+The API refuses to delete interface groups that carry a live static node IP (the
+secondary-NIC address assigned at cluster formation):
+`"intf_group2 cannot be modified. Unconfigure static IP on bond1 on node X first."`
+
+These groups (like `intf_group1`'s "system default" refusal) are cluster-lifetime objects
+removed automatically when the cluster is destroyed. The provider now silently removes
+them from Terraform state on either error, matching the existing behaviour for `intf_group1`.
+
+---
+
+## [2.5.1] — 2025-08-17
+
+### Changed
+
+#### Dependency upgrades — `go.mod`
+
+Bumped all direct and indirect Go module dependencies to their latest available
+versions. No provider schema, resource, or API behaviour changes.
+
+| Module | Old | New |
+|--------|-----|-----|
+| `hashicorp/terraform-plugin-sdk/v2` | v2.34.0 | v2.40.1 |
+| `hashicorp/terraform-plugin-log` | v0.9.0 | v0.11.0 |
+| `hashicorp/terraform-plugin-go` | v0.23.0 | v0.31.0 |
+| `hashicorp/go-plugin` | v1.6.0 | v1.8.0 |
+| `hashicorp/hcl/v2` | v2.20.1 | v2.24.0 |
+| `hashicorp/terraform-registry-address` | v0.2.3 | v0.5.0 |
+| `hashicorp/terraform-svchost` | v0.1.1 | v0.2.1 |
+| `hashicorp/go-hclog` | v1.5.0 | v1.6.3 |
+| `hashicorp/go-version` | v1.6.0 | v1.9.0 |
+| `hashicorp/yamux` | v0.1.1 | v0.1.2 |
+| `hashicorp/go-cty` | v1.4.1 (pseudo) | v1.5.0 |
+| `zclconf/go-cty` | v1.14.4 | v1.19.0 |
+| `google.golang.org/grpc` | v1.63.2 | v1.83.0 |
+| `google.golang.org/protobuf` | v1.34.0 | v1.36.12 |
+| `golang.org/x/crypto` | v0.54.0 | v0.55.0 |
+| `golang.org/x/net` | v0.56.0 | v0.58.0 |
+| `golang.org/x/mod` | v0.37.0 | v0.40.0 |
+| `golang.org/x/tools` | v0.47.0 | v0.49.0 |
+| `fatih/color` | v1.16.0 | v1.19.0 |
+| `agext/levenshtein` | v1.2.2 | v1.2.3 |
+| `mattn/go-colorable` | v0.1.13 | v0.1.15 |
+| `mattn/go-isatty` | v0.0.20 | v0.0.24 |
+| `oklog/run` | v1.0.0 | v1.2.0 |
+
+---
 
 ## [2.5.0] — 2025-08-17
 
@@ -841,6 +946,8 @@ Initial public release of the IBM Storage Defender Data Protect VMware IaC proje
 
 ---
 
+[2.5.2]: https://github.com/IBM/ibm-storage-defender-vm-iac/releases/tag/v2.5.2
+[2.5.1]: https://github.com/IBM/ibm-storage-defender-vm-iac/releases/tag/v2.5.1
 [2.5.0]: https://github.com/IBM/ibm-storage-defender-vm-iac/releases/tag/v2.5.0
 [2.4.0]: https://github.com/IBM/ibm-storage-defender-vm-iac/releases/tag/v2.4.0
 [2.3.0]: https://github.com/IBM/ibm-storage-defender-vm-iac/releases/tag/v2.3.0

@@ -9,7 +9,7 @@
 set -euo pipefail
 
 BINARY="terraform-provider-dataprotect"
-VERSION="2.5.0"
+VERSION="2.5.2"
 DIST="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/dist"
 mkdir -p "${DIST}"
 

@@ -241,3 +241,58 @@ intf_group2_vips = {
   #   }
   # ]
 }
+
+###############################################################################
+# Static Routes  (cluster_init only)
+#
+# Maps to Settings → Networking → Routes in the Cohesity UI.
+# Managed via POST /v2/network/routes.
+#
+# Each entry creates one dataprotect_static_route resource.
+# Routes are immutable — changing interface_group, destination_network, or
+# next_hop destroys and recreates the route (matching the UI: Add/Delete only).
+#
+# Changing description alone does NOT trigger a destroy+recreate. The
+# description is written once at creation. To update it on an existing route,
+# taint the resource first:
+#   terraform taint 'dataprotect_static_route.routes["intf_group1:0.0.0.0/0"]'
+#
+# Fields:
+#   interface_group     — Interface group the route is associated with.
+#                         Must match an interface group name on the cluster
+#                         (e.g. "intf_group1" for the primary NIC).
+#   destination_network — Destination in CIDR notation.
+#                         Use "0.0.0.0/0" for a default gateway route.
+#   next_hop            — Next-hop gateway IP address.
+#   description         — (Optional) Human-readable label shown in the UI.
+#
+# Leave as [] (default) to manage no static routes via Terraform.
+###############################################################################
+
+# static_routes = []   # default — no routes managed
+
+# Minimal example — single default gateway on the primary interface:
+# static_routes = [
+#   {
+#     interface_group     = "intf_group1"
+#     destination_network = "0.0.0.0/0"
+#     next_hop            = "192.168.10.1"
+#     description         = "default gateway"
+#   }
+# ]
+
+# Multi-route example — default gateway on primary + specific subnet on secondary:
+# static_routes = [
+#   {
+#     interface_group     = "intf_group1"
+#     destination_network = "0.0.0.0/0"
+#     next_hop            = "192.168.10.1"
+#     description         = "default gateway via intf_group1"
+#   },
+#   {
+#     interface_group     = "intf_group2"
+#     destination_network = "10.0.20.0/24"
+#     next_hop            = "10.0.10.1"
+#     description         = "backup client subnet via intf_group2"
+#   },
+# ]

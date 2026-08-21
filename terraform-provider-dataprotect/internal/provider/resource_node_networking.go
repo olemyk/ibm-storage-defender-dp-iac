@@ -498,12 +498,15 @@ func resourceNodeNetworkingDelete(d *schema.ResourceData, meta interface{}) erro
 			d.SetId("")
 			return nil
 		}
-		// The Cohesity API rejects deletion of the system-default interface group
-		// ("intf_group1 is the system default interface group. Cannot delete it.").
-		// Treat this as a no-op: the group will be removed automatically when the
-		// cluster itself is destroyed.
-		if strings.Contains(err.Error(), "system default interface group") {
-			log.Printf("[WARN] [dataprotect] node_networking: group %q is the system default — skipping delete (will be removed with the cluster)", groupName)
+		// The Cohesity API refuses deletion of interface groups that were created
+		// at cluster formation and are still in use:
+		//   - "intf_group1 is the system default interface group. Cannot delete it."
+		//   - "intf_group2 cannot be modified. Unconfigure static IP on bond1 on node X first."
+		// Both are cluster-lifetime objects — they are removed automatically when
+		// the cluster itself is destroyed. Remove from state only.
+		if strings.Contains(err.Error(), "system default interface group") ||
+			strings.Contains(err.Error(), "Unconfigure static IP") {
+			log.Printf("[WARN] [dataprotect] node_networking: group %q cannot be deleted by the cluster — removing from state only (will be removed with the cluster)", groupName)
 			d.SetId("")
 			return nil
 		}
