@@ -199,22 +199,107 @@ The limits below apply **per node** and govern both initial disk sizing and futu
 
 ## 2. OVA: Download & Upload to vCenter
 
+### 2.1 Download the OVA
+
 ```bash
 # Fast download with parallel connections
 aria2c \
   --max-connection-per-server=16 --split=16 \
   --min-split-size=50M --file-allocation=none \
-  --out=cohesity-esx-cluster-16-7.4.0_xx.ova \
-  "https://fixcentral.ibm.com/.../<release>/cohesity-esx-cluster-16-7.4.0_xx.ova"
+  --out=cohesity-esx-cluster-16-7.4.1_xx.ova \
+  "https://fixcentral.ibm.com/.../<release>/cohesity-esx-cluster-16-7.4.1_xx.ova"
+```
 
-# Upload to Content Library
+### 2.2 Upload to Content Library
+
+Use the `govc_import_ova.sh` helper script in `helper_scripts/`. It reads all connection and
+placement values directly from your `terraform.tfvars` file, so no flags need to be repeated.
+
+**Recommended — using `--tfvars` (password via environment variable):**
+
+```bash
+cd defender_dp_vmware_cluster
+
+export TF_VAR_vsphere_password="YourPassword"
+
+./helper_scripts/govc_import_ova.sh import-library \
+  --tfvars terraform.tfvars \
+  --ova    cohesity-esx-cluster-16-7.4.1_xx.ova
+```
+
+The script reads the following values automatically from `terraform.tfvars`:
+
+| tfvars key                     | Used as                                  |
+|--------------------------------|------------------------------------------|
+| `vsphere_server`               | vCenter hostname                         |
+| `vsphere_user`                 | vCenter username                         |
+| `vsphere_allow_unverified_ssl` | `--insecure` flag                        |
+| `content_library_name`         | target Content Library                   |
+| `content_library_item_name`    | library item name (default: OVA filename)|
+
+> **Password precedence (highest → lowest):**
+> 1. `$TF_VAR_vsphere_password` environment variable ← **use this, never store plaintext**
+> 2. `--password` flag
+> 3. `vsphere_password` value in the tfvars file
+
+**Re-upload / overwrite an existing library item:**
+
+```bash
+./helper_scripts/govc_import_ova.sh import-library \
+  --tfvars terraform.tfvars \
+  --ova    cohesity-esx-cluster-16-7.4.1_xx.ova \
+  --force
+```
+
+`--force` deletes the existing library item first, then re-imports.
+
+**Manual (explicit flags, no tfvars):**
+
+```bash
 export GOVC_URL="https://administrator@vsphere.local:YourPassword@vcenter.example.com"
 export GOVC_INSECURE=1
 
 govc library.create cohesity-ova-library
-govc library.import cohesity-ova-library /path/to/cohesity-esx-cluster-16-7.4.0_xx.ova
+govc library.import cohesity-ova-library /path/to/cohesity-esx-cluster-16-7.4.1_xx.ova
 govc library.ls /cohesity-ova-library/    # confirm item name
 ```
+
+Or with explicit flags to the helper script:
+
+```bash
+./helper_scripts/govc_import_ova.sh import-library \
+  --vcenter  vcenter.example.com \
+  --user     administrator@vsphere.local \
+  --password "YourPassword" \
+  --insecure \
+  --library  cohesity-ova-library \
+  --ova      /path/to/cohesity-esx-cluster-16-7.4.1_xx.ova
+```
+
+### 2.3 Script modes reference
+
+`govc_import_ova.sh` supports two modes:
+
+| Mode             | Purpose                                                                                         |
+|------------------|-------------------------------------------------------------------------------------------------|
+| `import-library` | Upload OVA to a vCenter Content Library item (**run once**, then Terraform handles deployments) |
+| `deploy-vm`      | Deploy a single VM directly from a local OVA — break-glass / troubleshooting only              |
+
+The `deploy-vm` mode also accepts `--tfvars` and populates `--datacenter`, `--datastore`,
+`--host`, `--folder`, `--data-ip`, `--netmask`, `--gateway`, `--frontend-network`, and
+secondary NIC parameters from tfvars. Only `--vm-name` must always be supplied explicitly.
+
+```bash
+# Break-glass: deploy node-01 directly from OVA (bypasses Content Library)
+export TF_VAR_vsphere_password="YourPassword"
+
+./helper_scripts/govc_import_ova.sh deploy-vm \
+  --tfvars terraform.tfvars \
+  --vm-name defender-cluster-node-01 \
+  --ova     cohesity-esx-cluster-16-7.4.1_xx.ova
+```
+
+Run `./helper_scripts/govc_import_ova.sh --help` for the full flag reference.
 
 ---
 

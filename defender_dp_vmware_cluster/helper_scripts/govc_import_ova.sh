@@ -24,7 +24,49 @@
 #   deploy-vm        Deploy a single VM directly from a local OVA file via
 #                    govc import.ova (idempotent — skips if VM already exists).
 #
+# TFVARS SHORTCUT
+#   Pass --tfvars <file> (or --tfvars ../terraform.tfvars) to load vCenter
+#   connection details and deployment parameters from a Terraform tfvars file
+#   instead of supplying every flag individually.  Any explicit flag supplied
+#   alongside --tfvars takes precedence over the tfvars value.
+#
+#   Values read from tfvars:
+#     vsphere_server          → --vcenter
+#     vsphere_user            → --user
+#     vsphere_password        → --password  (overridden by $TF_VAR_vsphere_password)
+#     vsphere_allow_unverified_ssl = true → --insecure
+#     content_library_name    → --library
+#     content_library_item_name → --library-item
+#     datacenter              → --datacenter
+#     datastore[0]            → --datastore
+#     host_system             → --host
+#     resource_pool           → --pool
+#     vm_folder               → --folder
+#     node_ips[0]             → --data-ip     (first node IP)
+#     subnet_mask             → --netmask
+#     gateway                 → --gateway
+#     frontend_network        → --frontend-network
+#     enable_secondary_network= true → --enable-secondary
+#     secondary_network       → --sec-network
+#     secondary_node_ips[0]   → --sec-ip      (first secondary IP)
+#     secondary_subnet_mask   → --sec-netmask
+#     secondary_gateway       → --sec-gateway
+#
+# PASSWORD PRECEDENCE (highest → lowest)
+#   1. $TF_VAR_vsphere_password environment variable
+#   2. --password flag
+#   3. vsphere_password in --tfvars file
+#
 # USAGE
+#   # Upload OVA to Content Library using tfvars (password via env var):
+#   export TF_VAR_vsphere_password="IBM2013ok!"
+#   ./govc_import_ova.sh import-library \
+#       --tfvars ../terraform.tfvars \
+#       --ova    ../cohesity-esx-cluster-16-7.4.1_xx.ova
+#
+#   # Force re-upload even if the library item already exists:
+#   ./govc_import_ova.sh import-library ... --force
+#
 #   # Upload OVA to Content Library (run once before terraform apply):
 #   ./govc_import_ova.sh import-library \
 #       --vcenter    vcenter.example.com \
@@ -93,10 +135,12 @@ fi
 ###############################################################################
 # Defaults
 ###############################################################################
+TFVARS_FILE=""
 VC_HOST=""; VC_USER=""; VC_PASS=""; VC_INSECURE=0
 DATACENTER=""; DATASTORE=""; HOST_SYSTEM=""; POOL=""
 VM_FOLDER=""; VM_NAME=""
 OVA_PATH=""; LIBRARY=""; LIBRARY_ITEM=""
+FORCE=0
 DATA_IP=""; NETMASK=""; GATEWAY=""; FRONTEND_NETWORK=""
 ENABLE_SECONDARY=0; SEC_NETWORK=""; SEC_IP=""; SEC_NETMASK=""; SEC_GATEWAY=""
 
@@ -105,6 +149,7 @@ ENABLE_SECONDARY=0; SEC_NETWORK=""; SEC_IP=""; SEC_NETMASK=""; SEC_GATEWAY=""
 ###############################################################################
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --tfvars)            TFVARS_FILE="$2";      shift 2 ;;
     --vcenter)           VC_HOST="$2";          shift 2 ;;
     --user)              VC_USER="$2";           shift 2 ;;
     --password)          VC_PASS="$2";           shift 2 ;;
@@ -127,6 +172,7 @@ while [[ $# -gt 0 ]]; do
     --sec-ip)            SEC_IP="$2";            shift 2 ;;
     --sec-netmask)       SEC_NETMASK="$2";       shift 2 ;;
     --sec-gateway)       SEC_GATEWAY="$2";       shift 2 ;;
+    --force)             FORCE=1;                shift 1 ;;
     --help|-h)
       sed -n '/^# NOTE/,/^# ==/{ /^# ==/d; s/^# //; s/^#$//; p }' "$0"
       exit 0 ;;
@@ -135,11 +181,102 @@ while [[ $# -gt 0 ]]; do
 done
 
 ###############################################################################
+# Load tfvars — populate any variable that was not explicitly set via flags.
+# Uses python3 to parse HCL-style key = "value" and key = true/false lines.
+# Explicit flags always win; tfvars only fills in blanks.
+###############################################################################
+if [[ -n "$TFVARS_FILE" ]]; then
+  [[ ! -f "$TFVARS_FILE" ]] && die "tfvars file not found: ${TFVARS_FILE}"
+  info "Loading configuration from tfvars: ${TFVARS_FILE}"
+
+  # Read all relevant values in one python3 pass, emit shell assignments.
+  _TFVARS_SHELL=$(python3 - "${TFVARS_FILE}" <<'PYEOF'
+import re, sys
+
+def get_str(content, key):
+    """Return first quoted string value for a simple key = "value" line."""
+    m = re.search(r'^\s*' + re.escape(key) + r'\s*=\s*"([^"]*)"', content, re.MULTILINE)
+    return m.group(1) if m else ""
+
+def get_bool(content, key):
+    """Return 'true' or 'false' for key = true/false."""
+    m = re.search(r'^\s*' + re.escape(key) + r'\s*=\s*(true|false)', content, re.MULTILINE)
+    return m.group(1) if m else ""
+
+def get_list_first(content, key):
+    """Return the first quoted string from a key = [ ... ] list."""
+    m = re.search(r'^\s*' + re.escape(key) + r'\s*=\s*\[([^\]]*)\]', content, re.MULTILINE | re.DOTALL)
+    if not m:
+        return ""
+    items = re.findall(r'"([^"]*)"', m.group(1))
+    return items[0] if items else ""
+
+content = open(sys.argv[1]).read()
+
+print(f'_TF_VCENTER={repr(get_str(content, "vsphere_server"))}')
+print(f'_TF_USER={repr(get_str(content, "vsphere_user"))}')
+print(f'_TF_PASS={repr(get_str(content, "vsphere_password"))}')
+print(f'_TF_INSECURE={repr(get_bool(content, "vsphere_allow_unverified_ssl"))}')
+print(f'_TF_DATACENTER={repr(get_str(content, "datacenter"))}')
+print(f'_TF_DATASTORE={repr(get_list_first(content, "datastore"))}')
+print(f'_TF_HOST={repr(get_str(content, "host_system"))}')
+print(f'_TF_POOL={repr(get_str(content, "resource_pool"))}')
+print(f'_TF_FOLDER={repr(get_str(content, "vm_folder"))}')
+print(f'_TF_LIBRARY={repr(get_str(content, "content_library_name"))}')
+print(f'_TF_LIBRARY_ITEM={repr(get_str(content, "content_library_item_name"))}')
+print(f'_TF_DATA_IP={repr(get_list_first(content, "node_ips"))}')
+print(f'_TF_NETMASK={repr(get_str(content, "subnet_mask"))}')
+print(f'_TF_GATEWAY={repr(get_str(content, "gateway"))}')
+print(f'_TF_FRONTEND_NETWORK={repr(get_str(content, "frontend_network"))}')
+print(f'_TF_ENABLE_SEC={repr(get_bool(content, "enable_secondary_network"))}')
+print(f'_TF_SEC_NETWORK={repr(get_str(content, "secondary_network"))}')
+print(f'_TF_SEC_IP={repr(get_list_first(content, "secondary_node_ips"))}')
+print(f'_TF_SEC_NETMASK={repr(get_str(content, "secondary_subnet_mask"))}')
+print(f'_TF_SEC_GATEWAY={repr(get_str(content, "secondary_gateway"))}')
+PYEOF
+)
+  eval "$_TFVARS_SHELL"
+
+  # Apply tfvars values only where explicit flags were not already given.
+  [[ -z "$VC_HOST"          && -n "${_TF_VCENTER:-}"       ]] && VC_HOST="$_TF_VCENTER"
+  [[ -z "$VC_USER"          && -n "${_TF_USER:-}"          ]] && VC_USER="$_TF_USER"
+  [[ -z "$VC_PASS"          && -n "${_TF_PASS:-}"          ]] && VC_PASS="$_TF_PASS"
+  [[ $VC_INSECURE -eq 0     && "${_TF_INSECURE:-}" == "true" ]] && VC_INSECURE=1
+  [[ -z "$DATACENTER"       && -n "${_TF_DATACENTER:-}"    ]] && DATACENTER="$_TF_DATACENTER"
+  [[ -z "$DATASTORE"        && -n "${_TF_DATASTORE:-}"     ]] && DATASTORE="$_TF_DATASTORE"
+  [[ -z "$HOST_SYSTEM"      && -n "${_TF_HOST:-}"          ]] && HOST_SYSTEM="$_TF_HOST"
+  [[ -z "$POOL"             && -n "${_TF_POOL:-}"          ]] && POOL="$_TF_POOL"
+  [[ -z "$VM_FOLDER"        && -n "${_TF_FOLDER:-}"        ]] && VM_FOLDER="$_TF_FOLDER"
+  [[ -z "$LIBRARY"          && -n "${_TF_LIBRARY:-}"       ]] && LIBRARY="$_TF_LIBRARY"
+  [[ -z "$LIBRARY_ITEM"     && -n "${_TF_LIBRARY_ITEM:-}"  ]] && LIBRARY_ITEM="$_TF_LIBRARY_ITEM"
+  [[ -z "$DATA_IP"          && -n "${_TF_DATA_IP:-}"       ]] && DATA_IP="$_TF_DATA_IP"
+  [[ -z "$NETMASK"          && -n "${_TF_NETMASK:-}"       ]] && NETMASK="$_TF_NETMASK"
+  [[ -z "$GATEWAY"          && -n "${_TF_GATEWAY:-}"       ]] && GATEWAY="$_TF_GATEWAY"
+  [[ -z "$FRONTEND_NETWORK" && -n "${_TF_FRONTEND_NETWORK:-}" ]] && FRONTEND_NETWORK="$_TF_FRONTEND_NETWORK"
+  [[ $ENABLE_SECONDARY -eq 0 && "${_TF_ENABLE_SEC:-}" == "true" ]] && ENABLE_SECONDARY=1
+  [[ -z "$SEC_NETWORK"      && -n "${_TF_SEC_NETWORK:-}"   ]] && SEC_NETWORK="$_TF_SEC_NETWORK"
+  [[ -z "$SEC_IP"           && -n "${_TF_SEC_IP:-}"        ]] && SEC_IP="$_TF_SEC_IP"
+  [[ -z "$SEC_NETMASK"      && -n "${_TF_SEC_NETMASK:-}"   ]] && SEC_NETMASK="$_TF_SEC_NETMASK"
+  [[ -z "$SEC_GATEWAY"      && -n "${_TF_SEC_GATEWAY:-}"   ]] && SEC_GATEWAY="$_TF_SEC_GATEWAY"
+fi
+
+###############################################################################
+# Password precedence:
+#   1. TF_VAR_vsphere_password (env var — never stored in tfvars)
+#   2. --password flag
+#   3. vsphere_password from --tfvars file (already set above as VC_PASS)
+###############################################################################
+if [[ -n "${TF_VAR_vsphere_password:-}" ]]; then
+  VC_PASS="${TF_VAR_vsphere_password}"
+  info "Using password from \$TF_VAR_vsphere_password"
+fi
+
+###############################################################################
 # Validate common required inputs
 ###############################################################################
-[[ -z "$VC_HOST" ]]   && die "--vcenter is required"
-[[ -z "$VC_USER" ]]   && die "--user is required"
-[[ -z "$VC_PASS" ]]   && die "--password is required"
+[[ -z "$VC_HOST" ]]   && die "--vcenter is required (or set vsphere_server in --tfvars)"
+[[ -z "$VC_USER" ]]   && die "--user is required (or set vsphere_user in --tfvars)"
+[[ -z "$VC_PASS" ]]   && die "Password is required: use --password, --tfvars, or export TF_VAR_vsphere_password"
 [[ -z "$OVA_PATH" ]]  && die "--ova is required"
 [[ ! -f "$OVA_PATH" ]] && die "OVA file not found: ${OVA_PATH}"
 
@@ -153,7 +290,7 @@ export GOVC_INSECURE="${VC_INSECURE}"
 # MODE: import-library — upload OVA to a Content Library item
 ###############################################################################
 if [[ "$MODE" == "import-library" ]]; then
-  [[ -z "$LIBRARY" ]] && die "--library is required for import-library mode"
+  [[ -z "$LIBRARY" ]] && die "--library is required for import-library mode (or set content_library_name in --tfvars)"
 
   info "Checking for Content Library: ${LIBRARY}"
   LIB_INFO=$(govc library.info "${LIBRARY}" 2>/dev/null || true)
@@ -174,9 +311,16 @@ if [[ "$MODE" == "import-library" ]]; then
   # Check if item already exists
   ITEM_LIST=$(govc library.ls "/${LIBRARY}/" 2>/dev/null || true)
   if echo "$ITEM_LIST" | grep -qF "${LIBRARY_ITEM}"; then
-    warn "Library item '${LIBRARY_ITEM}' already exists in '${LIBRARY}' — skipping import."
-    warn "  Delete it first if you need to re-upload: govc library.rm /${LIBRARY}/${LIBRARY_ITEM}"
-    exit 0
+    if [[ $FORCE -eq 1 ]]; then
+      info "Library item '${LIBRARY_ITEM}' exists — --force set, deleting before re-upload..."
+      govc library.rm "/${LIBRARY}/${LIBRARY_ITEM}"
+      ok "Deleted '${LIBRARY_ITEM}' from '${LIBRARY}'."
+    else
+      warn "Library item '${LIBRARY_ITEM}' already exists in '${LIBRARY}' — skipping import."
+      warn "  Re-upload with: $0 import-library ... --force"
+      warn "  Delete manually: govc library.rm /${LIBRARY}/${LIBRARY_ITEM}"
+      exit 0
+    fi
   fi
 
   info "Importing OVA into Content Library (this may take several minutes)..."
@@ -195,14 +339,14 @@ fi
 ###############################################################################
 # MODE: deploy-vm — deploy a single VM directly from a local OVA
 ###############################################################################
-[[ -z "$DATACENTER"       ]] && die "--datacenter is required for deploy-vm mode"
-[[ -z "$DATASTORE"        ]] && die "--datastore is required for deploy-vm mode"
-[[ -z "$HOST_SYSTEM"      ]] && die "--host is required for deploy-vm mode"
+[[ -z "$DATACENTER"       ]] && die "--datacenter is required for deploy-vm mode (or set datacenter in --tfvars)"
+[[ -z "$DATASTORE"        ]] && die "--datastore is required for deploy-vm mode (or set datastore in --tfvars)"
+[[ -z "$HOST_SYSTEM"      ]] && die "--host is required for deploy-vm mode (or set host_system in --tfvars)"
 [[ -z "$VM_NAME"          ]] && die "--vm-name is required for deploy-vm mode"
-[[ -z "$DATA_IP"          ]] && die "--data-ip is required for deploy-vm mode"
-[[ -z "$NETMASK"          ]] && die "--netmask is required for deploy-vm mode"
-[[ -z "$GATEWAY"          ]] && die "--gateway is required for deploy-vm mode"
-[[ -z "$FRONTEND_NETWORK" ]] && die "--frontend-network is required for deploy-vm mode"
+[[ -z "$DATA_IP"          ]] && die "--data-ip is required for deploy-vm mode (or set node_ips in --tfvars)"
+[[ -z "$NETMASK"          ]] && die "--netmask is required for deploy-vm mode (or set subnet_mask in --tfvars)"
+[[ -z "$GATEWAY"          ]] && die "--gateway is required for deploy-vm mode (or set gateway in --tfvars)"
+[[ -z "$FRONTEND_NETWORK" ]] && die "--frontend-network is required for deploy-vm mode (or set frontend_network in --tfvars)"
 if [[ $ENABLE_SECONDARY -eq 1 ]]; then
   [[ -z "$SEC_NETWORK" ]] && die "--sec-network is required when --enable-secondary is set"
   [[ -z "$SEC_IP"      ]] && die "--sec-ip is required when --enable-secondary is set"
